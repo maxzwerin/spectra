@@ -152,17 +152,19 @@ def timed_on_day(events: list[Event], day: date) -> list[Event]:
 
 def event_item(e: Event, max_lines: int, columns: int = 1):
     title_font = sans(FONT_SIZE["event_title"], bold=True)
-
     if e.all_day:
         line_h, pad_x, pad_y = EVENT["all_day_line_height"], EVENT["all_day_pad_x"], EVENT["all_day_pad_y"]
-        lines = wrap(e.title, title_font, EVENT_WIDTH - 2 * pad_x, max_lines)
-        height = 2 * pad_y + line_h * len(lines)
+        # Calculate the full span before wrapping so multi-day titles can use
+        # the entire width of their event box.
         box_width = EVENT_WIDTH + (columns - 1) * COLUMN_WIDTH
+        lines = wrap(e.title, title_font, box_width - 2 * pad_x, max_lines)
+        height = 2 * pad_y + line_h * len(lines)
 
         def paint(d, x, y):
             d.rectangle((x, y, x + box_width, y + height), fill=INK[e.ink])
             for n, line in enumerate(lines):
                 draw_text(d, (x + pad_x, y + pad_y + line_h * n), line, title_font, text_on(e.ink))
+
         return height, paint
 
     line_h = EVENT["timed_line_height"]
@@ -176,6 +178,7 @@ def event_item(e: Event, max_lines: int, columns: int = 1):
         for n, line in enumerate(lines):
             draw_text(d, (text_x, y + line_h * n), line, title_font)
         draw_text(d, (text_x, y + line_h * len(lines)), span(e), sans(FONT_SIZE["event_time"]))
+
     return height, paint
 
 
@@ -188,7 +191,6 @@ def all_day_rows(events: list[Event], days: list[date], max_lines: int) -> list[
         if cols:
             spans.append((cols[0], cols[-1], e))
     spans.sort(key=lambda s: (s[0], s[0] - s[1], s[2].start))  # earliest first, longest first
-
     rows, last_used = [], []
     for first, last, e in spans:
         row = next((r for r, end in enumerate(last_used) if end < first), None)
@@ -201,15 +203,21 @@ def all_day_rows(events: list[Event], days: list[date], max_lines: int) -> list[
     return rows
 
 
-def column_tops(rows: list[list], row_heights: list[int]) -> list[int]:
-    tops = [EVENTS_TOP] * DAYS
+def all_day_layout(rows: list[list], row_heights: list[int]) -> tuple[list[int], list[int]]:
+    row_ys = []
     y = EVENTS_TOP
-    for row, height in zip(rows, row_heights):
+    for height in row_heights:
+        row_ys.append(y)
         y += height + LAYOUT["event_gap"]
-        for first, last, _ in row:
+
+    tops = [EVENTS_TOP] * DAYS
+    for row, y in zip(rows, row_ys):
+        for first, last, (height, _) in row:
+            bottom = y + height + LAYOUT["event_gap"]
             for col in range(first, last + 1):
-                tops[col] = y
-    return tops
+                tops[col] = max(tops[col], bottom)
+
+    return row_ys, tops
 
 
 def fits(items: list, gap: int, available: int) -> bool:
@@ -291,20 +299,17 @@ def draw_event_grid(d):
 def draw_events(d, days: list[date], events: list[Event]):
     gap = LAYOUT["event_gap"]
     inset = LAYOUT["column_inset"]
-
     for max_lines in (EVENT["max_lines"], EVENT["compact_max_lines"]):
         rows = all_day_rows(events, days, max_lines)
         row_heights = [max(h for _, _, (h, _) in row) for row in rows]
-        tops = column_tops(rows, row_heights)
+        row_ys, tops = all_day_layout(rows, row_heights)
         timed = [[event_item(e, max_lines) for e in timed_on_day(events, day)] for day in days]
         if all(fits(items, gap, EVENTS_BOTTOM - top) for items, top in zip(timed, tops)):
             break  # if even compact doesn't fit, stack() adds "+N more"
 
-    y = EVENTS_TOP
-    for row, height in zip(rows, row_heights):
+    for row, y in zip(rows, row_ys):
         for first, _, (_, paint) in row:
             paint(d, column_x(first) + inset, y)
-        y += height + gap
 
     for i, (items, top) in enumerate(zip(timed, tops)):
         stack(d, column_x(i) + inset, items, top)
