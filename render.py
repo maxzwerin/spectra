@@ -75,6 +75,40 @@ EVENT_WIDTH = COLUMN_WIDTH - 2 * LAYOUT["column_inset"]
 EVENTS_TOP = LAYOUT["header_height"] + LAYOUT["day_header_height"]
 EVENTS_BOTTOM = SIZE[1] - LAYOUT["bottom_margin"]
 
+def fit_to_frame(img: Image.Image) -> Image.Image:
+    frame_size = getattr(config, "FRAME_SIZE", None)
+
+    if frame_size is None:
+        return img
+
+    orientation = getattr(config, "FRAME_ORIENTATION", "landscape")
+
+    frame_w, frame_h = frame_size
+
+    if frame_w <= 0 or frame_h <= 0:
+        raise ValueError("Frame dimensions must be positive.")
+
+    if orientation == "landscape":
+        frame_w, frame_h = max(frame_w, frame_h), min(frame_w, frame_h)
+    elif orientation == "portrait":
+        frame_w, frame_h = min(frame_w, frame_h), max(frame_w, frame_h)
+    else:
+        raise ValueError("FRAME_ORIENTATION must be 'landscape' or 'portrait'.")
+
+    frame_scale = min(SIZE[0] / frame_w, SIZE[1] / frame_h)
+    frame_px = (round(frame_w * frame_scale), round(frame_h * frame_scale))
+    scale = min(frame_px[0] / img.width, frame_px[1] / img.height)
+    calendar_size = (round(img.width * scale), round(img.height * scale))
+    calendar = img.resize(calendar_size, Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGB", SIZE, INK["white"])
+
+    x = (SIZE[0] - calendar.width) // 2
+    y = (SIZE[1] - calendar.height) // 2
+
+    canvas.paste(calendar, (x, y))
+
+    return canvas
 
 @lru_cache
 def serif(size: int) -> ImageFont.FreeTypeFont:
@@ -241,12 +275,7 @@ def stack(d, x: int, items: list, top: int):
 
 
 def heading_text(first: date, last: date) -> str:
-    if first.month == last.month:
-        return f"{first:%b %Y}".upper()
-    if first.year == last.year:
-        return f"{first:%b}-{last:%b %Y}"
-    return f"{first:%b %Y}-{last:%b %Y}"
-
+    return f"{first:%B %Y}".upper()
 
 def draw_legend_key(d, x: int, cy: int, name: str, ink: str):
     size = LEGEND["swatch"]
@@ -324,6 +353,8 @@ def render(today: date, events: list[Event], calendars: list[Calendar]) -> Image
     draw_day_headers(d, days)
     draw_event_grid(d)
     draw_events(d, days, events)
+
+    img = fit_to_frame(img)
 
     palette = Image.new("P", (1, 1))
     palette.putpalette([channel for rgb in INK.values() for channel in rgb])
