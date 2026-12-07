@@ -23,6 +23,8 @@ cd inky
 sudo reboot
 ```
 
+Partial refreshes require a Spectra 6 Inky display and Pimoroni's Inky library 2.7.0 or newer. Version 2.7.1 or newer is recommended for the 7.3-inch Spectra 6 panel. Other Inky models or older drivers continue to use full-screen refreshes.
+
 ### 2. Get Spectra + dependencies
 
 ```bash
@@ -54,6 +56,7 @@ vim config.py
 # config.py
 CLOCK_24H = False      # False: 9:30am   True: 09:30
 CHECK_MINUTES = 60     # how often to check for changes
+FULL_REFRESH_EVERY = 20  # full refresh after this many partial-region updates; 0 disables
 
 # colors: blue, green, red, yellow, black
 ICS_FEEDS = [
@@ -61,6 +64,8 @@ ICS_FEEDS = [
     {"name": "Family", "url": "https://calendar.google.com/calendar/ical/.../private-yyyy/basic.ics", "color": "red"},
 ]
 ```
+
+The dashboard uses partial refreshes when pixel changes are confined to one or two day columns. Startup, manual refreshes, date-window changes, header/layout changes, broader updates, and the configured periodic interval trigger a full refresh.
 
 ### 5. Run it
 

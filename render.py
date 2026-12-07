@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 from functools import lru_cache
+from math import ceil, floor
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -75,14 +76,13 @@ EVENT_WIDTH = COLUMN_WIDTH - 2 * LAYOUT["column_inset"]
 EVENTS_TOP = LAYOUT["header_height"] + LAYOUT["day_header_height"]
 EVENTS_BOTTOM = SIZE[1] - LAYOUT["bottom_margin"]
 
-def fit_to_frame(img: Image.Image) -> Image.Image:
+def frame_geometry(image_size: tuple[int, int] = SIZE):
+    """Return the rendered image scale, offset, and size for the configured frame."""
     frame_size = getattr(config, "FRAME_SIZE", None)
-
     if frame_size is None:
-        return img
+        return None
 
     orientation = getattr(config, "FRAME_ORIENTATION", "landscape")
-
     frame_w, frame_h = frame_size
 
     if frame_w <= 0 or frame_h <= 0:
@@ -95,19 +95,57 @@ def fit_to_frame(img: Image.Image) -> Image.Image:
     else:
         raise ValueError("FRAME_ORIENTATION must be 'landscape' or 'portrait'.")
 
+    width, height = image_size
     frame_scale = min(SIZE[0] / frame_w, SIZE[1] / frame_h)
     frame_px = (round(frame_w * frame_scale), round(frame_h * frame_scale))
-    scale = min(frame_px[0] / img.width, frame_px[1] / img.height)
-    calendar_size = (round(img.width * scale), round(img.height * scale))
+    scale = min(frame_px[0] / width, frame_px[1] / height)
+    rendered_size = (round(width * scale), round(height * scale))
+    offset = ((SIZE[0] - rendered_size[0]) // 2, (SIZE[1] - rendered_size[1]) // 2)
+    scale_x = rendered_size[0] / width
+    scale_y = rendered_size[1] / height
+    return scale_x, scale_y, offset[0], offset[1], rendered_size
+
+
+def partial_refresh_geometry() -> tuple[tuple[int, int, int, int], tuple[tuple[int, int, int, int], ...]]:
+    """Return output-pixel bounds for event content and each day column."""
+    geometry = frame_geometry(SIZE)
+    if geometry is None:
+        scale_x = scale_y = 1.0
+        offset_x = offset_y = 0
+    else:
+        scale_x, scale_y, offset_x, offset_y, _ = geometry
+
+    # Use one shared mapped edge for neighbouring columns so their regions
+    # meet exactly instead of overlapping due to floor/ceil rounding.
+    source_edges = [column_x(index) for index in range(DAYS)]
+    source_edges.append(column_x(DAYS - 1) + COLUMN_WIDTH)
+    display_edges = [offset_x + floor(edge * scale_x) for edge in source_edges]
+
+    # LANCZOS resizing can spread a changed source pixel beyond its original
+    # coordinate. Scale the safety margin with the downsampling ratio.
+    resample_padding = ceil(3 / min(scale_x, scale_y))
+    source_top = max(0, EVENTS_TOP - resample_padding)
+    source_bottom = min(SIZE[1], EVENTS_BOTTOM + resample_padding)
+    display_top = offset_y + floor(source_top * scale_y)
+    display_bottom = offset_y + ceil(source_bottom * scale_y)
+
+    content = (display_edges[0], display_top, display_edges[-1], display_bottom)
+    columns = tuple(
+        (display_edges[index], display_top, display_edges[index + 1], display_bottom)
+        for index in range(DAYS)
+    )
+    return content, columns
+
+
+def fit_to_frame(img: Image.Image) -> Image.Image:
+    geometry = frame_geometry(img.size)
+    if geometry is None:
+        return img
+
+    _, _, x, y, calendar_size = geometry
     calendar = img.resize(calendar_size, Image.Resampling.LANCZOS)
-
     canvas = Image.new("RGB", SIZE, INK["white"])
-
-    x = (SIZE[0] - calendar.width) // 2
-    y = (SIZE[1] - calendar.height) // 2
-
     canvas.paste(calendar, (x, y))
-
     return canvas
 
 @lru_cache
