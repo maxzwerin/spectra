@@ -814,6 +814,16 @@ def make_palette() -> Image.Image:
     palette.putpalette(values + [0] * (768 - len(values)))
     return palette
 
+def _pad_region(region, within, padding):
+    left, top, right, bottom = region
+    bound_left, bound_top, bound_right, bound_bottom = within
+
+    return (
+        max(bound_left, left - padding),
+        max(bound_top, top - padding),
+        min(bound_right, right + padding),
+        min(bound_bottom, bottom + padding),
+    )
 
 def layout_regions(layout: Layout) -> list[tuple[int, int, int, int]]:
     """Partition the panel into its shared header and individual day columns."""
@@ -902,17 +912,7 @@ def partial_refresh_plan(
     current: RenderResult,
     days_to_show: int = DAYS,
 ) -> tuple[list[tuple[int, int, int, int]], str]:
-    """Choose the smallest safe refresh region for a changed calendar frame.
-
-    Rules:
-    - Changes across multiple days, or a shared-header and day change, refresh
-      the full screen.
-    - A change to one day refreshes the entire day if any unchanged event in
-      that day moved or changed visible/hidden state.
-    - Otherwise, only the exact changed-pixel bounds are refreshed. This also
-      handles additions and deletions when no neighbouring item reflows.
-    - A header-only change refreshes only the changed header pixels.
-    """
+    """Choose the smallest safe refresh region for a changed calendar frame."""
 
     old_image = previous.image
     new_image = current.image
@@ -950,7 +950,9 @@ def partial_refresh_plan(
     if _day_has_reflow(previous.placements, current.placements, day_index):
         return [day_box], f"day {day_index + 1} changed and other items moved"
 
-    return [difference_box], f"localized change in day {day_index + 1}; other items stayed put"
+    padding = max(1, round(12, * layout.scale))
+    safe_box = _pad_region(difference_box, day_box, padding)
+    return [safe_box], f"localized change in day"
 
 
 def render_with_layout(

@@ -239,7 +239,6 @@ def refresh(
             # produce a full-screen refresh.
             try:
                 display.show_partial(frame.image, regions, speed=settings.partial_refresh_speed)
-                logger.info("Partial refresh: %s; region=%s", reason, regions[0])
                 return frame
             except Exception:
                 logger.exception("Partial refresh failed; falling back to a full refresh")
@@ -296,7 +295,7 @@ def main() -> None:
         raise SystemExit(2)
 
     logger.info(
-        "Starting Spectra: checking every %d minutes; showing %d days",
+        "Starting Spectra",
         settings.check_interval_seconds // 60,
         settings.days_to_show,
     )
