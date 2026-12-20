@@ -32,6 +32,7 @@ class Event:
     all_day: bool
     calendar: str
     ink: str
+    uid: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,7 @@ def _event_from_component(item: Any, calendar: Calendar) -> Event:
         all_day=all_day,
         calendar=calendar.id,
         ink=calendar.ink,
+        uid=str(item.get("UID", "") or "").strip(),
     )
 
 

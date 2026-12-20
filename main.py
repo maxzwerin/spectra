@@ -8,22 +8,15 @@ from datetime import date, datetime, time, timedelta
 import logging
 import time as time_module
 
-from PIL import Image
-
 import config
 
 from calendars import ICSFeeds
 from devices import InkyDisplay
-from render import DAYS, changed_regions, render
+from render import DAYS, RenderResult, partial_refresh_plan, render_with_layout
 
 
 logger = logging.getLogger("spectra")
 MIDNIGHT_GRACE_SECONDS = 5
-
-# A partial refresh costs the same display time as a full one, regardless of
-# region size (see config.example.py), so redrawing more than a couple of
-# separate regions this way is no longer a win over one plain full refresh.
-MAX_PARTIAL_REGIONS = 2
 
 
 class DateChangedDuringUpdate(Exception):
@@ -184,14 +177,14 @@ def seconds_until_next_check(
 def refresh(
     source: ICSFeeds,
     display: InkyDisplay,
-    previous: Image.Image | None,
+    previous: RenderResult | None,
     settings: Settings,
     force: bool = False,
-) -> Image.Image:
+) -> RenderResult:
     """Fetch, render, and show the calendar only when its image has changed.
 
-    Returns the image now shown, which becomes ``previous`` on the next call
-    so later updates can be diffed against it.
+    Returns the frame now shown, including event positions for later layout
+    comparisons.
     """
 
     today = date.today()
@@ -210,7 +203,7 @@ def refresh(
     if snapshot.usable_feeds == 0:
         raise RuntimeError("No calendar feeds are currently available; keeping the existing display")
 
-    panel = render(
+    frame = render_with_layout(
         today=today,
         events=snapshot.events,
         calendars=snapshot.calendars,
@@ -224,7 +217,7 @@ def refresh(
         days_to_show=settings.days_to_show,
     )
 
-    if not force and previous is not None and panel.tobytes() == previous.tobytes():
+    if not force and previous is not None and frame.image.tobytes() == previous.image.tobytes():
         logger.info("Calendar checked; display is already up to date")
         return previous
 
@@ -232,22 +225,27 @@ def refresh(
     # gets a full refresh, both to show the new date cleanly and to act as
     # the periodic full refresh partial updates rely on to stay colour-true.
     if not force and previous is not None and settings.partial_refresh_enabled:
-        regions = changed_regions(previous, panel, settings.days_to_show)
-        if regions and len(regions) <= MAX_PARTIAL_REGIONS:
-            # Expects InkyDisplay.show_partial(panel, regions, speed) where
-            # regions are (left, top, right, bottom) boxes and speed is one
-            # of "NORMAL"/"MEDIUM"/"FAST". Any failure (including an older
-            # inky or a non-Spectra6 display that doesn't support this) just
-            # falls back to a full refresh below.
+        regions, reason = partial_refresh_plan(previous, frame, settings.days_to_show)
+        if regions:
+            full_screen = (0, 0, frame.image.width, frame.image.height)
+            if regions == [full_screen]:
+                logger.info("Using full refresh: %s", reason)
+                display.show(frame.image)
+                return frame
+
+            # A local event change refreshes only its changed pixels. If any
+            # neighbouring event moved or became hidden, the plan refreshes
+            # the complete day column instead. Multiple affected days always
+            # produce a full-screen refresh.
             try:
-                display.show_partial(panel, regions, speed=settings.partial_refresh_speed)
-                logger.info("Partial refresh of %d region(s)", len(regions))
-                return panel
+                display.show_partial(frame.image, regions, speed=settings.partial_refresh_speed)
+                logger.info("Partial refresh: %s; region=%s", reason, regions[0])
+                return frame
             except Exception:
                 logger.exception("Partial refresh failed; falling back to a full refresh")
 
-    display.show(panel)
-    return panel
+    display.show(frame.image)
+    return frame
 
 
 def run(
@@ -257,7 +255,7 @@ def run(
 ) -> None:
     """Run the calendar polling loop until the service is stopped."""
 
-    previous: Image.Image | None = None
+    previous: RenderResult | None = None
     force = True
     last_checked_date: date | None = None
 

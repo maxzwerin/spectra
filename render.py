@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+from typing import Callable
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from calendars import Calendar, Event, at
 
@@ -116,6 +117,68 @@ class Layout:
     @property
     def events_bottom(self) -> int:
         return self.height - self.bottom_margin
+
+
+@dataclass(frozen=True)
+class EventLayout:
+    """An event's calculated size and drawing function."""
+
+    key: tuple[str, ...]
+    content_key: tuple[str, ...]
+    height: int
+    paint: Callable[[ImageDraw.ImageDraw, int, int], None]
+
+
+@dataclass(frozen=True)
+class EventPlacement:
+    """The position/visibility of one event within one displayed day."""
+
+    key: tuple[str, ...]
+    content_key: tuple[str, ...]
+    day_index: int
+    visible: bool
+    top: int | None
+    bottom: int | None
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    """Rendered panel plus event geometry used to choose safe partial updates."""
+
+    image: Image.Image
+    placements: tuple[EventPlacement, ...]
+
+
+def event_identity(event: Event) -> tuple[str, ...]:
+    """Return a stable identity for matching an event across feed updates.
+
+    ICS UIDs let title/end-time edits remain recognisable as the same event.
+    DTSTART distinguishes separate occurrences of a recurring event. Feeds
+    without UIDs fall back to all event fields, favouring safety over guessing.
+    """
+
+    if event.uid:
+        return (event.calendar, event.uid, event.start.isoformat())
+    return (
+        event.calendar,
+        event.title,
+        event.start.isoformat(),
+        event.end.isoformat(),
+        str(event.all_day),
+        event.ink,
+    )
+
+
+def event_content_key(event: Event) -> tuple[str, ...]:
+    """Return the visible event fields, excluding its stable identity."""
+
+    return (
+        event.title,
+        event.start.isoformat(),
+        event.end.isoformat(),
+        str(event.all_day),
+        event.ink,
+    )
 
 
 def make_layout(width: int, height: int, days_count: int = DAYS) -> Layout:
@@ -290,7 +353,7 @@ def event_item(
     max_lines: int,
     clock_24h: bool,
     columns: int = 1,
-):
+) -> EventLayout:
     title_font = sans(font_size("event_title", layout), bold=True)
 
     if event.all_day:
@@ -312,7 +375,7 @@ def event_item(
                     text_on(event.ink),
                 )
 
-        return height, paint
+        return EventLayout(event_identity(event), event_content_key(event), height, paint)
 
     line_height = round(EVENT["timed_line_height"] * layout.scale)
     text_indent = round(EVENT["text_indent"] * layout.scale)
@@ -337,7 +400,7 @@ def event_item(
             sans(font_size("event_time", layout)),
         )
 
-    return height, paint
+    return EventLayout(event_identity(event), event_content_key(event), height, paint)
 
 
 def all_day_rows(
@@ -370,14 +433,14 @@ def all_day_rows(
             rows.append([])
             last_used.append(-1)
 
-        event_layout = event_item(
+        item = event_item(
             event,
             layout,
             max_lines=max_lines,
             clock_24h=False,
             columns=last - first + 1,
         )
-        rows[row_index].append((first, last, event_layout))
+        rows[row_index].append((first, last, item))
         last_used[row_index] = last
 
     return rows
@@ -396,8 +459,8 @@ def all_day_layout(
 
     tops = [layout.events_top] * layout.days_count
     for row, y in zip(rows, row_ys):
-        for first, last, (height, _) in row:
-            bottom = y + height + layout.event_gap
+        for first, last, item in row:
+            bottom = y + item.height + layout.event_gap
             for column in range(first, last + 1):
                 tops[column] = max(tops[column], bottom)
 
@@ -407,7 +470,27 @@ def all_day_layout(
 def fits(items: list, gap: int, available: int) -> bool:
     if not items:
         return True
-    return sum(height for height, _ in items) + gap * (len(items) - 1) <= available
+    return sum(item.height for item in items) + gap * (len(items) - 1) <= available
+
+
+def record_placement(
+    placements: list[EventPlacement],
+    item: EventLayout,
+    day_index: int,
+    *,
+    top: int | None = None,
+    visible: bool,
+) -> None:
+    placements.append(
+        EventPlacement(
+            key=item.key,
+            content_key=item.content_key,
+            day_index=day_index,
+            visible=visible,
+            top=top if visible else None,
+            bottom=top + item.height if visible and top is not None else None,
+        )
+    )
 
 
 def stack(
@@ -416,6 +499,8 @@ def stack(
     items: list,
     top: int,
     layout: Layout,
+    day_index: int,
+    placements: list[EventPlacement],
     bottom: int | None = None,
 ) -> int:
     """Draw timed events and return how many were hidden by column overflow."""
@@ -423,18 +508,21 @@ def stack(
     bottom = layout.events_bottom if bottom is None else bottom
     if fits(items, layout.event_gap, bottom - top):
         y = top
-        for height, paint in items:
-            paint(draw, x, y)
-            y += height + layout.event_gap
+        for item in items:
+            item.paint(draw, x, y)
+            record_placement(placements, item, day_index, top=y, visible=True)
+            y += item.height + layout.event_gap
         return 0
 
     # Once a column overflows, reserve a complete line for the "+N more"
     # indicator instead of allowing its text to be clipped at the screen edge.
     label_bottom = bottom - layout.more_height
     y = top
-    for index, (height, paint) in enumerate(items):
-        if y + height > label_bottom:
+    for index, item in enumerate(items):
+        if y + item.height > label_bottom:
             remaining = len(items) - index
+            for hidden_item in items[index:]:
+                record_placement(placements, hidden_item, day_index, visible=False)
             if top <= label_bottom:
                 draw_text(
                     draw,
@@ -445,8 +533,9 @@ def stack(
                 return 0
             return remaining
 
-        paint(draw, x, y)
-        y += height + layout.event_gap
+        item.paint(draw, x, y)
+        record_placement(placements, item, day_index, top=y, visible=True)
+        y += item.height + layout.event_gap
     return 0
 
 
@@ -592,7 +681,7 @@ def draw_events(
     clock_24h: bool,
     max_event_lines: int,
     compact_max_event_lines: int,
-) -> None:
+) -> tuple[EventPlacement, ...]:
     """Draw all-day rows first, then timed events in each day column."""
 
     selected_rows = None
@@ -606,7 +695,7 @@ def draw_events(
 
     for max_lines in line_options:
         rows = all_day_rows(events, days, layout, max_lines)
-        row_heights = [max(height for _, _, (height, _) in row) for row in rows]
+        row_heights = [max(item.height for _, _, item in row) for row in rows]
         row_ys, tops = all_day_layout(rows, row_heights, layout)
         timed = [
             [
@@ -626,19 +715,22 @@ def draw_events(
 
     hidden_all_day = [0] * layout.days_count
     visible_tops = [layout.events_top] * layout.days_count
+    placements: list[EventPlacement] = []
 
     for row, y in zip(selected_rows, selected_row_ys):
-        for first, last, (height, paint) in row:
-            if y + height <= layout.events_bottom:
-                paint(draw, column_x(first, layout) + layout.column_inset, y)
+        for first, last, item in row:
+            if y + item.height <= layout.events_bottom:
+                item.paint(draw, column_x(first, layout) + layout.column_inset, y)
                 for column in range(first, last + 1):
+                    record_placement(placements, item, column, top=y, visible=True)
                     visible_tops[column] = max(
                         visible_tops[column],
-                        y + height + layout.event_gap,
+                        y + item.height + layout.event_gap,
                     )
             else:
                 for column in range(first, last + 1):
                     hidden_all_day[column] += 1
+                    record_placement(placements, item, column, visible=False)
 
     for index, items in enumerate(selected_timed):
         footer_y = layout.events_bottom - layout.more_height
@@ -649,6 +741,8 @@ def draw_events(
             items,
             visible_tops[index],
             layout,
+            index,
+            placements,
             bottom=bottom,
         )
 
@@ -670,6 +764,8 @@ def draw_events(
                 label,
                 label_font,
             )
+
+    return tuple(placements)
 
 
 def fit_to_frame(
@@ -720,44 +816,185 @@ def make_palette() -> Image.Image:
 
 
 def layout_regions(layout: Layout) -> list[tuple[int, int, int, int]]:
-    """Partition the panel into boxes suitable for a partial refresh.
-
-    The first box is the shared header band (month heading + legend); the
-    rest are one per day column, covering that day's weekday/date row and
-    its events. Together they cover every pixel exactly once, so a change
-    confined to a single day's events maps to a single small box.
-    """
+    """Partition the panel into its shared header and individual day columns."""
 
     regions = [(0, 0, layout.width, layout.header_height)]
     for index in range(layout.days_count):
         left = 0 if index == 0 else column_x(index, layout)
         right = layout.width if index == layout.days_count - 1 else column_x(index + 1, layout)
-        regions.append((left, layout.header_height, right, layout.height))
+        regions.append((left, layout.events_top, right, layout.height))
     return regions
 
 
-def changed_regions(
+def _changed_bbox(
     previous: Image.Image,
     current: Image.Image,
-    days_to_show: int = DAYS,
-) -> list[tuple[int, int, int, int]]:
-    """Return the boxes that actually differ between two rendered frames.
+    box: tuple[int, int, int, int],
+) -> tuple[int, int, int, int] | None:
+    """Return the exact pixel-difference bounds within a crop."""
 
-    Diffing is an exact pixel-for-pixel crop comparison (no estimation), and
-    boxes follow the same header/day-column partition used to lay out the
-    calendar. Returns the whole panel as a single box if the previous frame
-    is a different size, which should only happen after a config change.
+    old_crop = previous.crop(box).convert("RGB")
+    new_crop = current.crop(box).convert("RGB")
+    bounds = ImageChops.difference(old_crop, new_crop).getbbox()
+    if bounds is None:
+        return None
+
+    left, top, right, bottom = bounds
+    return (
+        box[0] + left,
+        box[1] + top,
+        box[0] + right,
+        box[1] + bottom,
+    )
+
+
+def _day_has_reflow(
+    previous: tuple[EventPlacement, ...],
+    current: tuple[EventPlacement, ...],
+    day_index: int,
+) -> bool:
+    """Check whether any event present in both frames moved or became hidden."""
+
+    old_by_key: dict[tuple, list[tuple[tuple[str, ...], bool, int | None]]] = {}
+    new_by_key: dict[tuple, list[tuple[tuple[str, ...], bool, int | None]]] = {}
+
+    for placement in previous:
+        if placement.day_index == day_index:
+            old_by_key.setdefault(placement.key, []).append(
+                (placement.content_key, placement.visible, placement.top)
+            )
+
+    for placement in current:
+        if placement.day_index == day_index:
+            new_by_key.setdefault(placement.key, []).append(
+                (placement.content_key, placement.visible, placement.top)
+            )
+
+    for key in old_by_key.keys() & new_by_key.keys():
+        # Sorting handles duplicate event instances without relying on their
+        # order in the downloaded feed. Ignore an event whose content itself
+        # changed: only an unchanged neighbouring item moving/appearing/
+        # disappearing means the update has reflowed the rest of the day.
+        old_items = sorted(old_by_key[key], key=repr)
+        new_items = sorted(new_by_key[key], key=repr)
+        if len(old_items) != len(new_items):
+            return True
+        for old_content, old_visible, old_top in old_items:
+            match_index = next(
+                (
+                    index
+                    for index, (new_content, _, _) in enumerate(new_items)
+                    if new_content == old_content
+                ),
+                None,
+            )
+            if match_index is None:
+                continue
+            _, new_visible, new_top = new_items.pop(match_index)
+            if (old_visible, old_top) != (new_visible, new_top):
+                return True
+
+    return False
+
+
+def partial_refresh_plan(
+    previous: RenderResult,
+    current: RenderResult,
+    days_to_show: int = DAYS,
+) -> tuple[list[tuple[int, int, int, int]], str]:
+    """Choose the smallest safe refresh region for a changed calendar frame.
+
+    Rules:
+    - Changes across multiple days, or a shared-header and day change, refresh
+      the full screen.
+    - A change to one day refreshes the entire day if any unchanged event in
+      that day moved or changed visible/hidden state.
+    - Otherwise, only the exact changed-pixel bounds are refreshed. This also
+      handles additions and deletions when no neighbouring item reflows.
+    - A header-only change refreshes only the changed header pixels.
     """
 
-    if previous.size != current.size:
-        return [(0, 0, current.width, current.height)]
+    old_image = previous.image
+    new_image = current.image
+    full_screen = (0, 0, new_image.width, new_image.height)
 
-    layout = make_layout(current.width, current.height, days_to_show)
-    return [
-        box
-        for box in layout_regions(layout)
-        if previous.crop(box).tobytes() != current.crop(box).tobytes()
+    if old_image.size != new_image.size:
+        return [full_screen], "display dimensions changed"
+
+    layout = make_layout(new_image.width, new_image.height, days_to_show)
+    header_box = (0, 0, layout.width, layout.header_height)
+    header_diff = _changed_bbox(old_image, new_image, header_box)
+
+    day_boxes = layout_regions(layout)[1:]
+    day_diffs = [
+        (index, box, _changed_bbox(old_image, new_image, box))
+        for index, box in enumerate(day_boxes)
     ]
+    day_diffs = [item for item in day_diffs if item[2] is not None]
+
+    if len(day_diffs) > 1:
+        return [full_screen], "changes affect multiple days"
+
+    if header_diff is not None and day_diffs:
+        return [full_screen], "changes affect the shared header and a day"
+
+    if header_diff is not None:
+        return [header_diff], "header-only change"
+
+    if not day_diffs:
+        return [], "no visual changes"
+
+    day_index, day_box, difference_box = day_diffs[0]
+    assert difference_box is not None
+
+    if _day_has_reflow(previous.placements, current.placements, day_index):
+        return [day_box], f"day {day_index + 1} changed and other items moved"
+
+    return [difference_box], f"localized change in day {day_index + 1}; other items stayed put"
+
+
+def render_with_layout(
+    today: date,
+    events: list[Event],
+    calendars: list[Calendar],
+    *,
+    width: int = BASE_SIZE[0],
+    height: int = BASE_SIZE[1],
+    clock_24h: bool = False,
+    frame_size: tuple[float, float] | None = None,
+    frame_orientation: str = "landscape",
+    max_event_lines: int = 2,
+    compact_max_event_lines: int = 1,
+    days_to_show: int = DAYS,
+) -> RenderResult:
+    """Render the six-colour panel and retain event positions for safe diffs."""
+
+    if not 1 <= days_to_show <= 7:
+        raise ValueError("days_to_show must be between 1 and 7")
+    if max_event_lines < 1 or compact_max_event_lines < 1:
+        raise ValueError("Event line limits must be positive")
+
+    layout = make_layout(width, height, days_to_show)
+    days = [today + timedelta(days=index) for index in range(days_to_show)]
+    image = Image.new("RGB", (width, height), INK["white"])
+    draw = ImageDraw.Draw(image)
+
+    draw_page_header(draw, days, calendars, layout)
+    draw_day_headers(draw, days, layout)
+    draw_event_grid(draw, layout)
+    placements = draw_events(
+        draw,
+        days,
+        events,
+        layout,
+        clock_24h,
+        max_event_lines,
+        compact_max_event_lines,
+    )
+
+    image = fit_to_frame(image, frame_size, frame_orientation)
+    image = image.quantize(palette=make_palette(), dither=Image.Dither.NONE)
+    return RenderResult(image=image, placements=placements)
 
 
 def render(
@@ -774,31 +1011,18 @@ def render(
     compact_max_event_lines: int = 1,
     days_to_show: int = DAYS,
 ) -> Image.Image:
-    """Render the calendar into a six-colour indexed image for Inky."""
+    """Backward-compatible image-only rendering helper."""
 
-    if not 1 <= days_to_show <= 7:
-        raise ValueError("days_to_show must be between 1 and 7")
-    if max_event_lines < 1 or compact_max_event_lines < 1:
-        raise ValueError("Event line limits must be positive")
-
-    layout = make_layout(width, height, days_to_show)
-    days = [today + timedelta(days=index) for index in range(days_to_show)]
-    image = Image.new("RGB", (width, height), INK["white"])
-    draw = ImageDraw.Draw(image)
-    draw.fontmode = "1"
-
-    draw_page_header(draw, days, calendars, layout)
-    draw_day_headers(draw, days, layout)
-    draw_event_grid(draw, layout)
-    draw_events(
-        draw,
-        days,
-        events,
-        layout,
-        clock_24h,
-        max_event_lines,
-        compact_max_event_lines,
-    )
-
-    image = fit_to_frame(image, frame_size, frame_orientation)
-    return image.quantize(palette=make_palette(), dither=Image.Dither.NONE)
+    return render_with_layout(
+        today=today,
+        events=events,
+        calendars=calendars,
+        width=width,
+        height=height,
+        clock_24h=clock_24h,
+        frame_size=frame_size,
+        frame_orientation=frame_orientation,
+        max_event_lines=max_event_lines,
+        compact_max_event_lines=compact_max_event_lines,
+        days_to_show=days_to_show,
+    ).image
