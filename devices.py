@@ -1,8 +1,7 @@
-"""Small hardware wrappers for the Inky display and refresh button."""
+"""Hardware wrapper for the Inky display."""
 
 from __future__ import annotations
 
-from datetime import timedelta
 import logging
 import time
 
@@ -149,62 +148,3 @@ class InkyDisplay:
         elapsed = time.monotonic() - start
         logger.info("Partial refresh of %d region(s) took %.1fs", len(regions), elapsed)
         return elapsed
-
-
-class RefreshButton:
-    """Wait for the Inky refresh button using libgpiod edge events."""
-
-    def __init__(self, gpio: int = 5, debounce_ms: int = 50):
-        import gpiodevice
-        from gpiod.line import Bias, Direction, Edge
-        import gpiod
-
-        if not isinstance(gpio, int) or isinstance(gpio, bool) or gpio < 0:
-            raise ValueError("Refresh button GPIO must be a non-negative BCM GPIO number")
-        if debounce_ms < 0:
-            raise ValueError("GPIO_DEBOUNCE_MS cannot be negative")
-
-        chip = gpiodevice.find_chip_by_platform()
-        offset = chip.line_offset_from_id(gpio)
-        settings = gpiod.LineSettings(
-            direction=Direction.INPUT,
-            bias=Bias.PULL_UP,
-            edge_detection=Edge.FALLING,
-            debounce_period=timedelta(milliseconds=debounce_ms),
-        )
-        self.request = chip.request_lines(
-            consumer="spectra-calendar",
-            config={offset: settings},
-        )
-        self.gpio = gpio
-        logger.info("Refresh button listening on BCM GPIO %d", gpio)
-
-    def wait(self, seconds: float) -> bool:
-        """Block until a button press or timeout; return True on a press."""
-
-        timeout = timedelta(seconds=max(0.0, seconds))
-        if not self.request.wait_edge_events(timeout):
-            return False
-
-        events = self.request.read_edge_events()
-        return bool(events)
-
-    def close(self) -> None:
-        """Release the GPIO line request."""
-
-        if self.request is not None:
-            self.request.release()
-            self.request = None
-
-
-class TimerWait:
-    """Fallback wait when the optional physical refresh button is disabled."""
-
-    @staticmethod
-    def wait(seconds: float) -> bool:
-        time.sleep(max(0.0, seconds))
-        return False
-
-    @staticmethod
-    def close() -> None:
-        return None

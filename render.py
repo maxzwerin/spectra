@@ -452,7 +452,7 @@ def stack(
 
 def heading_text(first: date, last: date) -> str:
     # The four-day view is headed by the month containing its first day.
-    return f"{first:%B %Y}".upper()
+    return f"{first:%B %Y}"
 
 
 def draw_legend_key(

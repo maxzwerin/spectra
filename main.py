@@ -13,7 +13,7 @@ from PIL import Image
 import config
 
 from calendars import ICSFeeds
-from devices import InkyDisplay, RefreshButton, TimerWait
+from devices import InkyDisplay
 from render import DAYS, changed_regions, render
 
 
@@ -43,9 +43,6 @@ class Settings:
     refresh_speed: str
     event_max_lines: int
     event_compact_max_lines: int
-    button_enabled: bool
-    button_gpio: int
-    gpio_debounce_ms: int
     partial_refresh_enabled: bool
     partial_refresh_speed: str
 
@@ -143,16 +140,6 @@ def load_settings() -> Settings:
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError(f"{name} must be a positive integer")
 
-    button_enabled = getattr(config, "REFRESH_BUTTON_ENABLED", True)
-    if not isinstance(button_enabled, bool):
-        raise ValueError("REFRESH_BUTTON_ENABLED must be True or False")
-    button_gpio = getattr(config, "REFRESH_BUTTON_GPIO", 5)
-    debounce_ms = getattr(config, "GPIO_DEBOUNCE_MS", 50)
-    if not isinstance(button_gpio, int) or isinstance(button_gpio, bool) or button_gpio < 0:
-        raise ValueError("REFRESH_BUTTON_GPIO must be a non-negative BCM GPIO number")
-    if not isinstance(debounce_ms, int) or isinstance(debounce_ms, bool) or debounce_ms < 0:
-        raise ValueError("GPIO_DEBOUNCE_MS must be a non-negative integer")
-
     partial_refresh_enabled = getattr(config, "PARTIAL_REFRESH_ENABLED", True)
     if not isinstance(partial_refresh_enabled, bool):
         raise ValueError("PARTIAL_REFRESH_ENABLED must be True or False")
@@ -173,9 +160,6 @@ def load_settings() -> Settings:
         refresh_speed=refresh_speed,
         event_max_lines=event_max_lines,
         event_compact_max_lines=compact_max_lines,
-        button_enabled=button_enabled,
-        button_gpio=button_gpio,
-        gpio_debounce_ms=debounce_ms,
         partial_refresh_enabled=partial_refresh_enabled,
         partial_refresh_speed=partial_refresh_speed,
     )
@@ -269,7 +253,6 @@ def refresh(
 def run(
     source: ICSFeeds,
     display: InkyDisplay,
-    button,
     settings: Settings,
 ) -> None:
     """Run the calendar polling loop until the service is stopped."""
@@ -302,17 +285,7 @@ def run(
             force = True
             continue
 
-        try:
-            force = button.wait(wait_seconds)
-        except Exception:
-            logger.exception("Refresh-button wait failed; disabling the button and continuing with timed polling")
-            try:
-                button.close()
-            except Exception:
-                logger.exception("Could not release the failed refresh button GPIO request")
-            button = TimerWait()
-            force = False
-            time_module.sleep(min(wait_seconds, settings.retry_interval_seconds))
+        time_module.sleep(wait_seconds)
 
 
 def main() -> None:
@@ -338,30 +311,12 @@ def main() -> None:
         logger.exception("Could not initialise the Inky display")
         raise
 
-    if settings.button_enabled:
-        try:
-            button = RefreshButton(
-                gpio=settings.button_gpio,
-                debounce_ms=settings.gpio_debounce_ms,
-            )
-        except Exception:
-            logger.exception("Could not initialise the refresh button; timed updates will continue")
-            button = TimerWait()
-    else:
-        button = TimerWait()
-        logger.info("Physical refresh button disabled")
-
     try:
-        run(source, display, button, settings)
+        run(source, display, settings)
     except KeyboardInterrupt:
         logger.info("Stopping Spectra")
     finally:
-        try:
-            button.close()
-        except Exception:
-            logger.exception("Could not release the refresh button GPIO request")
-        finally:
-            source.close()
+        source.close()
 
 
 if __name__ == "__main__":
