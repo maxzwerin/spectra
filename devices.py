@@ -1,5 +1,3 @@
-"""Hardware wrapper for the Inky display."""
-
 from __future__ import annotations
 
 import logging
@@ -82,16 +80,12 @@ class InkyDisplay:
                 f"display expects {self.width}x{self.height}"
             )
 
-        # A region may still be set from an earlier partial refresh, and the
-        # panel speed may still be the partial one; put both back before a
-        # full refresh.
+        start = time.monotonic()
+        self.inky.set_image(panel)
         if self._supports_partial:
             self.inky.reset_region()
         if self._full_speed_value is not None:
             self.inky.speed = self._full_speed_value
-
-        start = time.monotonic()
-        self.inky.set_image(panel)
         self.inky.show()
         elapsed = time.monotonic() - start
         logger.info("Full display refresh took %.1fs", elapsed)
@@ -101,15 +95,15 @@ class InkyDisplay:
         self,
         panel,
         regions: list[tuple[int, int, int, int]],
-        speed: str = "FAST",
+        speed: str = "MEDIUM",
     ) -> float:
         """Refresh only the given (left, top, right, bottom) boxes.
 
         Follows Pimoroni's own example (examples/spectra6/month_calendar.py):
         set_image() once with the full panel, then set_region() + show() for
-        each box in turn, at the given speed. The region and the full-refresh
-        speed are both restored afterwards (even on failure) so a later,
-        plain show() isn't left pointed at a stale region or speed.
+        each box in turn, at the given speed. The selected region and partial
+        speed remain in the driver after the update. The next full show() resets
+        the region and restores the configured full-refresh speed.
 
         Raises PartialRefreshUnsupported if this driver/display doesn't
         support set_region()/reset_region() at all; callers should treat
@@ -131,19 +125,16 @@ class InkyDisplay:
         speed_value = self._resolve_speed(speed)
 
         start = time.monotonic()
-        try:
-            self.inky.set_image(panel)
-            for left, top, right, bottom in regions:
-                self.inky.set_region(left, top, right - left, bottom - top)
-                if speed_value is not None:
-                    self.inky.speed = speed_value
-                self.inky.show()
-        finally:
-            # Always leave the panel ready for a plain, full-panel show()
-            # again, even if a region partway through failed.
-            self.inky.reset_region()
-            if self._full_speed_value is not None:
-                self.inky.speed = self._full_speed_value
+        # Match Pimoroni's example: load the complete image once, then select
+        # and refresh each requested window. Do not reset the region or restore
+        # full speed here. The next full show() clears the region and restores
+        # the configured full-refresh speed before refreshing the whole panel.
+        self.inky.set_image(panel)
+        for left, top, right, bottom in regions:
+            self.inky.set_region(left, top, right - left, bottom - top)
+            if speed_value is not None:
+                self.inky.speed = speed_value
+            self.inky.show()
 
         elapsed = time.monotonic() - start
         logger.info("Partial refresh of %d region(s) took %.1fs", len(regions), elapsed)

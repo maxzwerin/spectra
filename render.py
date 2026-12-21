@@ -1,9 +1,3 @@
-"""Calendar image layout and drawing helpers.
-
-The drawing code is intentionally procedural: tweak the constants near the top,
-then follow render() -> draw_page_header()/draw_day_headers()/draw_events().
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -950,7 +944,7 @@ def partial_refresh_plan(
     if _day_has_reflow(previous.placements, current.placements, day_index):
         return [day_box], f"day {day_index + 1} changed and other items moved"
 
-    padding = max(1, round(12, * layout.scale))
+    padding = max(1, round(12 * layout.scale))
     safe_box = _pad_region(difference_box, day_box, padding)
     return [safe_box], f"localized change in day"
 

@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-"""Spectra: a four-day calendar dashboard for Pimoroni Inky."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -137,7 +134,7 @@ def load_settings() -> Settings:
     if not isinstance(partial_refresh_enabled, bool):
         raise ValueError("PARTIAL_REFRESH_ENABLED must be True or False")
 
-    partial_refresh_speed = str(getattr(config, "PARTIAL_REFRESH_SPEED", "FAST")).upper()
+    partial_refresh_speed = str(getattr(config, "PARTIAL_REFRESH_SPEED", "MEDIUM")).upper()
     if partial_refresh_speed not in {"NORMAL", "MEDIUM", "FAST"}:
         raise ValueError("PARTIAL_REFRESH_SPEED must be NORMAL, MEDIUM, or FAST")
 
