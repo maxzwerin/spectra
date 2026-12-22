@@ -1,34 +1,43 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from math import ceil, floor
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont
 
-import config
 from calendars import Calendar, Event, at
 
-import fontpkg
 
-FIRA_DIR = Path(fontpkg.path("Fira Sans")).parent
-SERIF_PATH = fontpkg.path("Instrument Serif")
-
-SIZE = (800, 480)
 DAYS = 4
+BASE_SIZE = (800, 480)
 
-INK = {"black": (0, 0, 0), "white": (255, 255, 255), "green": (0, 255, 0), "blue": (0, 0, 255), "red": (255, 0, 0), "yellow": (255, 255, 0)}
+# The order is deliberate. It matches the original renderer's six-colour
+# palette. The Inky driver handles palette conversion for Spectra 6 variants.
+INK = {
+    "black": (0, 0, 0),
+    "white": (255, 255, 255),
+    "green": (0, 255, 0),
+    "blue": (0, 0, 255),
+    "red": (255, 0, 0),
+    "yellow": (255, 255, 0),
+}
+PALETTE_ORDER = ("black", "white", "green", "blue", "red", "yellow")
 
-
+# Layout values are defined at 800x480 and scaled for other display sizes.
 LAYOUT = {
-    "margin": 14,             # left/right page margin
-    "header_height": 80,      # page header (month + legend); day headers start below it
-    "day_header_height": 70,  # day name + number block; events start below it
-    "bottom_margin": 10,      # space left under the event area
-    "event_gap": 6,           # vertical space between events in a column
-    "column_inset": 6,        # gap between a column divider and the events on either side of it
-    "day_number_offset": 10,  # day number sits this far below the day name
-    "more_height": 22,        # room reserved for the "+N more" label
-    "more_inset": 4,          # left padding of the "+N more" label
+    "margin": 14,
+    "header_height": 80,
+    "day_header_height": 70,
+    "bottom_margin": 10,
+    "event_gap": 6,
+    "column_inset": 6,
+    "day_number_offset": 10,
+    "more_height": 22,
+    "more_inset": 4,
 }
 
 FONT_SIZE = {
@@ -42,8 +51,8 @@ FONT_SIZE = {
 }
 
 DIVIDER = {
-    "period": 8,    # distance from one dash to the next
-    "dash": 2,      # length of one dash
+    "period": 8,
+    "dash": 2,
 }
 
 EVENT = {
@@ -51,13 +60,11 @@ EVENT = {
     "all_day_pad_x": 8,
     "all_day_pad_y": 5,
     "timed_line_height": 19,
-    "timed_pad_y": 1,       # extra height below the time line
+    "timed_pad_y": 1,
     "bar_width": 5,
     "bar_top_inset": 0,
     "bar_bottom_inset": 3,
-    "text_indent": 12,      # text starts this far right of the bar's left edge
-    "max_lines": 2,
-    "compact_max_lines": 1,
+    "text_indent": 12,
 }
 
 LEGEND = {
@@ -71,223 +78,332 @@ LEGEND = {
     "center_y": 12,
 }
 
-COLUMN_WIDTH = (SIZE[0] - 2 * LAYOUT["margin"]) // DAYS
-EVENT_WIDTH = COLUMN_WIDTH - 2 * LAYOUT["column_inset"]
-EVENTS_TOP = LAYOUT["header_height"] + LAYOUT["day_header_height"]
-EVENTS_BOTTOM = SIZE[1] - LAYOUT["bottom_margin"]
 
-def frame_geometry(image_size: tuple[int, int] = SIZE):
-    """Return the rendered image scale, offset, and size for the configured frame."""
-    frame_size = getattr(config, "FRAME_SIZE", None)
-    if frame_size is None:
-        return None
+@dataclass(frozen=True)
+class Layout:
+    width: int
+    height: int
+    scale: float
+    margin: int
+    header_height: int
+    day_header_height: int
+    bottom_margin: int
+    event_gap: int
+    column_inset: int
+    day_number_offset: int
+    more_height: int
+    more_inset: int
+    divider_period: int
+    divider_dash: int
+    days_count: int
 
-    orientation = getattr(config, "FRAME_ORIENTATION", "landscape")
-    frame_w, frame_h = frame_size
+    @property
+    def column_width(self) -> int:
+        return (self.width - 2 * self.margin) // self.days_count
 
-    if frame_w <= 0 or frame_h <= 0:
-        raise ValueError("Frame dimensions must be positive.")
+    @property
+    def event_width(self) -> int:
+        return self.column_width - 2 * self.column_inset
 
-    if orientation == "landscape":
-        frame_w, frame_h = max(frame_w, frame_h), min(frame_w, frame_h)
-    elif orientation == "portrait":
-        frame_w, frame_h = min(frame_w, frame_h), max(frame_w, frame_h)
-    else:
-        raise ValueError("FRAME_ORIENTATION must be 'landscape' or 'portrait'.")
+    @property
+    def events_top(self) -> int:
+        return self.header_height + self.day_header_height
 
-    width, height = image_size
-    frame_scale = min(SIZE[0] / frame_w, SIZE[1] / frame_h)
-    frame_px = (round(frame_w * frame_scale), round(frame_h * frame_scale))
-    scale = min(frame_px[0] / width, frame_px[1] / height)
-    rendered_size = (round(width * scale), round(height * scale))
-    offset = ((SIZE[0] - rendered_size[0]) // 2, (SIZE[1] - rendered_size[1]) // 2)
-    scale_x = rendered_size[0] / width
-    scale_y = rendered_size[1] / height
-    return scale_x, scale_y, offset[0], offset[1], rendered_size
+    @property
+    def events_bottom(self) -> int:
+        return self.height - self.bottom_margin
 
 
-def partial_refresh_geometry() -> tuple[tuple[int, int, int, int], tuple[tuple[int, int, int, int], ...]]:
-    """Return output-pixel bounds for event content and each day column."""
-    geometry = frame_geometry(SIZE)
-    if geometry is None:
-        scale_x = scale_y = 1.0
-        offset_x = offset_y = 0
-    else:
-        scale_x, scale_y, offset_x, offset_y, _ = geometry
+@dataclass(frozen=True)
+class EventLayout:
+    """An event's calculated size and drawing function."""
 
-    # Use one shared mapped edge for neighbouring columns so their regions
-    # meet exactly instead of overlapping due to floor/ceil rounding.
-    source_edges = [column_x(index) for index in range(DAYS)]
-    source_edges.append(column_x(DAYS - 1) + COLUMN_WIDTH)
-    display_edges = [offset_x + floor(edge * scale_x) for edge in source_edges]
+    height: int
+    paint: Callable[[ImageDraw.ImageDraw, int, int], None]
 
-    # LANCZOS resizing can spread a changed source pixel beyond its original
-    # coordinate. Scale the safety margin with the downsampling ratio.
-    resample_padding = ceil(3 / min(scale_x, scale_y))
-    source_top = max(0, EVENTS_TOP - resample_padding)
-    source_bottom = min(SIZE[1], EVENTS_BOTTOM + resample_padding)
-    display_top = offset_y + floor(source_top * scale_y)
-    display_bottom = offset_y + ceil(source_bottom * scale_y)
 
-    content = (display_edges[0], display_top, display_edges[-1], display_bottom)
-    columns = tuple(
-        (display_edges[index], display_top, display_edges[index + 1], display_bottom)
-        for index in range(DAYS)
+def make_layout(width: int, height: int, days_count: int = DAYS) -> Layout:
+    """Build display-specific dimensions from the 800x480 design baseline."""
+
+    if width < 320 or height < 200:
+        raise ValueError(f"Display is too small for this layout: {width}x{height}")
+    if not isinstance(days_count, int) or isinstance(days_count, bool) or not 1 <= days_count <= 7:
+        raise ValueError("days_count must be an integer from 1 to 7")
+
+    scale = min(width / BASE_SIZE[0], height / BASE_SIZE[1])
+
+    def px(value: int) -> int:
+        return max(1, round(value * scale))
+
+    return Layout(
+        width=width,
+        height=height,
+        scale=scale,
+        margin=px(LAYOUT["margin"]),
+        header_height=px(LAYOUT["header_height"]),
+        day_header_height=px(LAYOUT["day_header_height"]),
+        bottom_margin=px(LAYOUT["bottom_margin"]),
+        event_gap=px(LAYOUT["event_gap"]),
+        column_inset=px(LAYOUT["column_inset"]),
+        day_number_offset=px(LAYOUT["day_number_offset"]),
+        more_height=px(LAYOUT["more_height"]),
+        more_inset=px(LAYOUT["more_inset"]),
+        divider_period=px(DIVIDER["period"]),
+        divider_dash=px(DIVIDER["dash"]),
+        days_count=days_count,
     )
-    return content, columns
 
 
-def fit_to_frame(img: Image.Image) -> Image.Image:
-    geometry = frame_geometry(img.size)
-    if geometry is None:
-        return img
+def font_size(name: str, layout: Layout) -> int:
+    return max(8, round(FONT_SIZE[name] * layout.scale))
 
-    _, _, x, y, calendar_size = geometry
-    calendar = img.resize(calendar_size, Image.Resampling.LANCZOS)
-    canvas = Image.new("RGB", SIZE, INK["white"])
-    canvas.paste(calendar, (x, y))
-    return canvas
 
-@lru_cache
+@lru_cache(maxsize=None)
 def serif(size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(SERIF_PATH), size)
+    import fontpkg
 
-@lru_cache
+    return ImageFont.truetype(str(fontpkg.path("Instrument Serif")), size)
+
+
+@lru_cache(maxsize=None)
 def sans(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-    name = "Bold" if bold else "Regular"
-    return ImageFont.truetype(str(FIRA_DIR / f"FiraSans-{name}.ttf"), size)
+    import fontpkg
+
+    font_dir = Path(fontpkg.path("Fira Sans")).parent
+    variant = "Bold" if bold else "Regular"
+    return ImageFont.truetype(str(font_dir / f"FiraSans-{variant}.ttf"), size)
 
 
-def draw_text(d, xy, text, fnt, ink="black", anchor="la"):
-    d.text(xy, text, font=fnt, fill=INK[ink], anchor=anchor)
+def draw_text(draw: ImageDraw.ImageDraw, xy, text: str, text_font, ink: str = "black", anchor: str = "la") -> None:
+    draw.text(xy, text, font=text_font, fill=INK[ink], anchor=anchor)
 
 
-def wrap(text: str, fnt, width: int, max_lines: int) -> list[str]:
-    lines, line = [], ""
+def split_long_word(word: str, text_font, width: int) -> list[str]:
+    """Split a single unbroken word so it cannot run into the next column."""
+
+    chunks = []
+    chunk = ""
+    for character in word:
+        candidate = chunk + character
+        if chunk and text_font.getlength(candidate) > width:
+            chunks.append(chunk)
+            chunk = character
+        else:
+            chunk = candidate
+    if chunk:
+        chunks.append(chunk)
+    return chunks or [""]
+
+
+def truncate_line(text: str, text_font, width: int, force_ellipsis: bool = False) -> str:
+    """Fit one line and add an ellipsis when it must be shortened."""
+
+    if text_font.getlength(text) <= width and not force_ellipsis:
+        return text
+
+    suffix = "…"
+    while text and text_font.getlength(text + suffix) > width:
+        text = text[:-1]
+    return text.rstrip() + suffix
+
+
+def wrap(text: str, text_font, width: int, max_lines: int) -> list[str]:
+    """Wrap text by words, including words longer than the available width."""
+
+    if width <= 0:
+        return [""]
+    if max_lines < 1:
+        raise ValueError("max_lines must be at least one")
+
+    words = []
     for word in text.split():
+        words.extend(split_long_word(word, text_font, width))
+
+    lines = []
+    line = ""
+    for word in words:
         candidate = f"{line} {word}".strip()
-        if fnt.getlength(candidate) <= width:
+        if text_font.getlength(candidate) <= width:
             line = candidate
         else:
             if line:
                 lines.append(line)
             line = word
-    lines.append(line)
+
+    if line:
+        lines.append(line)
+    if not lines:
+        lines = [""]
+
     if len(lines) > max_lines:
         lines = lines[:max_lines]
-        last = lines[-1]
-        while last and fnt.getlength(last + "…") > width:
-            last = last[:-1]
-        lines[-1] = last.rstrip() + "…"
+        lines[-1] = truncate_line(lines[-1], text_font, width, force_ellipsis=True)
+
     return lines
 
 
-def column_x(index: int) -> int:
-    return LAYOUT["margin"] + index * COLUMN_WIDTH
+def column_x(index: int, layout: Layout) -> int:
+    return layout.margin + index * layout.column_width
 
 
 def text_on(ink: str) -> str:
     return "black" if ink == "yellow" else "white"
 
 
-def clock_parts(t: datetime) -> tuple[str, str]:
-    minutes = f":{t.minute:02d}" if t.minute else ""
-    return f"{t.hour % 12 or 12}{minutes}", ("am" if t.hour < 12 else "pm")
+def clock_parts(value: datetime) -> tuple[str, str]:
+    minutes = f":{value.minute:02d}" if value.minute else ""
+    return f"{value.hour % 12 or 12}{minutes}", ("am" if value.hour < 12 else "pm")
 
 
-def clock(t: datetime) -> str:
-    if config.CLOCK_24H:
-        return t.strftime("%H:%M")
-    number, period = clock_parts(t)
+def clock(value: datetime, clock_24h: bool) -> str:
+    if clock_24h:
+        return value.strftime("%H:%M")
+    number, period = clock_parts(value)
     return f"{number}{period}"
 
 
-def span(e: Event) -> str:
-    if e.end <= e.start:
-        return clock(e.start)
-    if config.CLOCK_24H:
-        return f"{clock(e.start)}-{clock(e.end)}"
-    start_num, start_period = clock_parts(e.start)
-    end_num, end_period = clock_parts(e.end)
+def span(event: Event, clock_24h: bool) -> str:
+    if event.end <= event.start:
+        return clock(event.start, clock_24h)
+    if clock_24h:
+        return f"{clock(event.start, True)}-{clock(event.end, True)}"
+
+    start_number, start_period = clock_parts(event.start)
+    end_number, end_period = clock_parts(event.end)
     if start_period == end_period:
-        return f"{start_num}-{end_num}{end_period}"
-    return f"{start_num}{start_period}-{end_num}{end_period}"
+        return f"{start_number}-{end_number}{end_period}"
+    return f"{start_number}{start_period}-{end_number}{end_period}"
 
 
-def overlaps(e: Event, day: date) -> bool:
-    return e.start < at(day + timedelta(days=1)) and e.end > at(day)
+def overlaps(event: Event, day: date) -> bool:
+    """Return whether an event intersects a local calendar day."""
+
+    return event.start < at(day + timedelta(days=1)) and event.end > at(day)
 
 
 def timed_on_day(events: list[Event], day: date) -> list[Event]:
-    return sorted((e for e in events if not e.all_day and overlaps(e, day)), key=lambda e: e.start)
+    return sorted(
+        (event for event in events if not event.all_day and overlaps(event, day)),
+        key=lambda event: event.start,
+    )
 
 
-def event_item(e: Event, max_lines: int, columns: int = 1):
-    title_font = sans(FONT_SIZE["event_title"], bold=True)
-    if e.all_day:
-        line_h, pad_x, pad_y = EVENT["all_day_line_height"], EVENT["all_day_pad_x"], EVENT["all_day_pad_y"]
-        # Calculate the full span before wrapping so multi-day titles can use
-        # the entire width of their event box.
-        box_width = EVENT_WIDTH + (columns - 1) * COLUMN_WIDTH
-        lines = wrap(e.title, title_font, box_width - 2 * pad_x, max_lines)
-        height = 2 * pad_y + line_h * len(lines)
+def event_item(
+    event: Event,
+    layout: Layout,
+    max_lines: int,
+    clock_24h: bool,
+    columns: int = 1,
+) -> EventLayout:
+    title_font = sans(font_size("event_title", layout), bold=True)
 
-        def paint(d, x, y):
-            d.rectangle((x, y, x + box_width, y + height), fill=INK[e.ink])
-            for n, line in enumerate(lines):
-                draw_text(d, (x + pad_x, y + pad_y + line_h * n), line, title_font, text_on(e.ink))
+    if event.all_day:
+        line_height = round(EVENT["all_day_line_height"] * layout.scale)
+        padding_x = round(EVENT["all_day_pad_x"] * layout.scale)
+        padding_y = round(EVENT["all_day_pad_y"] * layout.scale)
+        box_width = layout.event_width + (columns - 1) * layout.column_width
+        lines = wrap(event.title, title_font, box_width - 2 * padding_x, max_lines)
+        height = 2 * padding_y + line_height * len(lines)
 
-        return height, paint
+        def paint(draw: ImageDraw.ImageDraw, x: int, y: int) -> None:
+            draw.rectangle((x, y, x + box_width, y + height), fill=INK[event.ink])
+            for index, line in enumerate(lines):
+                draw_text(
+                    draw,
+                    (x + padding_x, y + padding_y + line_height * index),
+                    line,
+                    title_font,
+                    text_on(event.ink),
+                )
 
-    line_h = EVENT["timed_line_height"]
-    lines = wrap(e.title, title_font, EVENT_WIDTH - EVENT["text_indent"], max_lines)
-    height = line_h * (len(lines) + 1) + EVENT["timed_pad_y"]
+        return EventLayout(height, paint)
 
-    def paint(d, x, y):
-        bar = (x, y + EVENT["bar_top_inset"], x + EVENT["bar_width"], y + height - EVENT["bar_bottom_inset"])
-        d.rectangle(bar, fill=INK[e.ink])
-        text_x = x + EVENT["text_indent"]
-        for n, line in enumerate(lines):
-            draw_text(d, (text_x, y + line_h * n), line, title_font)
-        draw_text(d, (text_x, y + line_h * len(lines)), span(e), sans(FONT_SIZE["event_time"]))
+    line_height = round(EVENT["timed_line_height"] * layout.scale)
+    text_indent = round(EVENT["text_indent"] * layout.scale)
+    bar_width = round(EVENT["bar_width"] * layout.scale)
+    bar_bottom_inset = round(EVENT["bar_bottom_inset"] * layout.scale)
+    padding_y = round(EVENT["timed_pad_y"] * layout.scale)
+    lines = wrap(event.title, title_font, layout.event_width - text_indent, max_lines)
+    height = line_height * (len(lines) + 1) + padding_y
 
-    return height, paint
+    def paint(draw: ImageDraw.ImageDraw, x: int, y: int) -> None:
+        draw.rectangle(
+            (x, y, x + bar_width, y + height - bar_bottom_inset),
+            fill=INK[event.ink],
+        )
+        text_x = x + text_indent
+        for index, line in enumerate(lines):
+            draw_text(draw, (text_x, y + line_height * index), line, title_font)
+        draw_text(
+            draw,
+            (text_x, y + line_height * len(lines)),
+            span(event, clock_24h),
+            sans(font_size("event_time", layout)),
+        )
+
+    return EventLayout(height, paint)
 
 
-def all_day_rows(events: list[Event], days: list[date], max_lines: int) -> list[list]:
+def all_day_rows(
+    events: list[Event],
+    days: list[date],
+    layout: Layout,
+    max_lines: int,
+) -> list[list]:
+    """Pack multi-day all-day events into non-overlapping horizontal rows."""
+
     spans = []
-    for e in events:
-        if not e.all_day:
+    for event in events:
+        if not event.all_day:
             continue
-        cols = [i for i, day in enumerate(days) if overlaps(e, day)]
-        if cols:
-            spans.append((cols[0], cols[-1], e))
-    spans.sort(key=lambda s: (s[0], s[0] - s[1], s[2].start))  # earliest first, longest first
-    rows, last_used = [], []
-    for first, last, e in spans:
-        row = next((r for r, end in enumerate(last_used) if end < first), None)
-        if row is None:
-            row = len(rows)
+        columns = [index for index, day in enumerate(days) if overlaps(event, day)]
+        if columns:
+            spans.append((columns[0], columns[-1], event))
+
+    spans.sort(key=lambda item: (item[0], item[0] - item[1], item[2].start))
+    rows: list[list] = []
+    last_used: list[int] = []
+
+    for first, last, event in spans:
+        row_index = next(
+            (index for index, last_column in enumerate(last_used) if last_column < first),
+            None,
+        )
+        if row_index is None:
+            row_index = len(rows)
             rows.append([])
             last_used.append(-1)
-        rows[row].append((first, last, event_item(e, max_lines, last - first + 1)))
-        last_used[row] = last
+
+        item = event_item(
+            event,
+            layout,
+            max_lines=max_lines,
+            clock_24h=False,
+            columns=last - first + 1,
+        )
+        rows[row_index].append((first, last, item))
+        last_used[row_index] = last
+
     return rows
 
 
-def all_day_layout(rows: list[list], row_heights: list[int]) -> tuple[list[int], list[int]]:
+def all_day_layout(
+    rows: list[list],
+    row_heights: list[int],
+    layout: Layout,
+) -> tuple[list[int], list[int]]:
     row_ys = []
-    y = EVENTS_TOP
+    y = layout.events_top
     for height in row_heights:
         row_ys.append(y)
-        y += height + LAYOUT["event_gap"]
+        y += height + layout.event_gap
 
-    tops = [EVENTS_TOP] * DAYS
+    tops = [layout.events_top] * layout.days_count
     for row, y in zip(rows, row_ys):
-        for first, last, (height, _) in row:
-            bottom = y + height + LAYOUT["event_gap"]
-            for col in range(first, last + 1):
-                tops[col] = max(tops[col], bottom)
+        for first, last, item in row:
+            bottom = y + item.height + layout.event_gap
+            for column in range(first, last + 1):
+                tops[column] = max(tops[column], bottom)
 
     return row_ys, tops
 
@@ -295,105 +411,428 @@ def all_day_layout(rows: list[list], row_heights: list[int]) -> tuple[list[int],
 def fits(items: list, gap: int, available: int) -> bool:
     if not items:
         return True
-    return sum(h for h, _ in items) + gap * (len(items) - 1) <= available
+    return sum(item.height for item in items) + gap * (len(items) - 1) <= available
 
 
-def stack(d, x: int, items: list, top: int):
-    gap = LAYOUT["event_gap"]
+def stack(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    items: list,
+    top: int,
+    layout: Layout,
+    bottom: int | None = None,
+) -> int:
+    """Draw timed events and return how many were hidden by column overflow."""
+
+    bottom = layout.events_bottom if bottom is None else bottom
+    if fits(items, layout.event_gap, bottom - top):
+        y = top
+        for item in items:
+            item.paint(draw, x, y)
+            y += item.height + layout.event_gap
+        return 0
+
+    # Once a column overflows, reserve a complete line for the "+N more"
+    # indicator instead of allowing its text to be clipped at the screen edge.
+    label_bottom = bottom - layout.more_height
     y = top
-    for i, (height, paint) in enumerate(items):
-        is_last = i == len(items) - 1
-        room = EVENTS_BOTTOM - (0 if is_last else LAYOUT["more_height"])
-        if y + height > room:
-            label = f"+{len(items) - i} more"
-            draw_text(d, (x + LAYOUT["more_inset"], y), label, sans(FONT_SIZE["more"], bold=True))
-            return
-        paint(d, x, y)
-        y += height + gap
+    for index, item in enumerate(items):
+        if y + item.height > label_bottom:
+            remaining = len(items) - index
+            if top <= label_bottom:
+                draw_text(
+                    draw,
+                    (x + layout.more_inset, y),
+                    f"+{remaining} more",
+                    sans(font_size("more", layout), bold=True),
+                )
+                return 0
+            return remaining
+
+        item.paint(draw, x, y)
+        y += item.height + layout.event_gap
+    return 0
 
 
 def heading_text(first: date, last: date) -> str:
-    return f"{first:%B %Y}".upper()
+    # The four-day view is headed by the month containing its first day.
+    return f"{first:%B %Y}"
 
-def draw_legend_key(d, x: int, cy: int, name: str, ink: str):
-    size = LEGEND["swatch"]
+
+def draw_legend_key(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    center_y: int,
+    name: str,
+    ink: str,
+    layout: Layout,
+) -> None:
+    size = max(6, round(LEGEND["swatch"] * layout.scale))
     half = size // 2
-    d.rounded_rectangle((x, cy - half, x + size, cy + half), LEGEND["swatch_radius"],
-                        fill=INK[ink], outline=INK["black"], width=LEGEND["swatch_outline"])
-    text_x = x + size + LEGEND["swatch_text_gap"]
-    draw_text(d, (text_x, cy), name, sans(FONT_SIZE["legend"]), "black", "lm")
+    radius = max(1, round(LEGEND["swatch_radius"] * layout.scale))
+    outline = max(1, round(LEGEND["swatch_outline"] * layout.scale))
+    text_gap = round(LEGEND["swatch_text_gap"] * layout.scale)
+    draw.rounded_rectangle(
+        (x, center_y - half, x + size, center_y + half),
+        radius,
+        fill=INK[ink],
+        outline=INK["black"],
+        width=outline,
+    )
+    draw_text(
+        draw,
+        (x + size + text_gap, center_y),
+        name,
+        sans(font_size("legend", layout)),
+        "black",
+        "lm",
+    )
 
 
-def draw_legend(d, calendars: list[Calendar]):
-    font = sans(FONT_SIZE["legend"])
-    chrome = LEGEND["swatch"] + LEGEND["swatch_text_gap"] + LEGEND["item_gap"]
-    names = [wrap(c.name, font, LEGEND["name_max_width"], 1)[0] for c in calendars]
-    widths = [chrome + font.getlength(n) for n in names]
-    available = SIZE[0] - 2 * LAYOUT["margin"] - LEGEND["reserved_width"]
-    while sum(widths) > available:
-        names.pop()
-        widths.pop()
-    # The last item's trailing gap hangs past the margin so its text lines up with it.
-    x = SIZE[0] - LAYOUT["margin"] + LEGEND["item_gap"] - sum(widths)
-    for cal, name, width in zip(calendars, names, widths):
-        draw_legend_key(d, x, LEGEND["center_y"], name, cal.ink)
-        x += width
+def draw_legend(
+    draw: ImageDraw.ImageDraw,
+    calendars: list[Calendar],
+    layout: Layout,
+) -> None:
+    font = sans(font_size("legend", layout))
+    item_gap = round(LEGEND["item_gap"] * layout.scale)
+    swatch = max(6, round(LEGEND["swatch"] * layout.scale))
+    text_gap = round(LEGEND["swatch_text_gap"] * layout.scale)
+    chrome = swatch + text_gap + item_gap
+    reserved = round(LEGEND["reserved_width"] * layout.scale)
+    available = layout.width - 2 * layout.margin - reserved
+
+    items = []
+    for calendar in calendars:
+        name = truncate_line(
+            calendar.name,
+            font,
+            round(LEGEND["name_max_width"] * layout.scale),
+        )
+        item_width = chrome + int(font.getlength(name))
+        items.append((calendar, name, item_width))
+
+    visible_count = len(items)
+    omitted = 0
+    while visible_count:
+        omitted = len(items) - visible_count
+        visible_width = sum(item[2] for item in items[:visible_count])
+        suffix_width = int(font.getlength(f"+{omitted}")) + item_gap if omitted else 0
+        if visible_width + suffix_width <= available:
+            break
+        visible_count -= 1
+
+    omitted = len(items) - visible_count
+    visible_width = sum(item[2] for item in items[:visible_count])
+    suffix = f"+{omitted}" if omitted else ""
+    suffix_width = int(font.getlength(suffix)) + item_gap if suffix else 0
+    total_width = visible_width + suffix_width
+    x = layout.width - layout.margin - total_width + item_gap
+    center_y = round(LEGEND["center_y"] * layout.scale)
+
+    for calendar, name, item_width in items[:visible_count]:
+        draw_legend_key(draw, x, center_y, name, calendar.ink, layout)
+        x += item_width
+
+    if suffix:
+        draw_text(draw, (x, center_y), suffix, font, "black", "lm")
 
 
-def draw_page_header(d, days: list[date], calendars: list[Calendar]):
-    draw_text(d, (LAYOUT["margin"], 0), heading_text(days[0], days[-1]), serif(FONT_SIZE["month"]))
+def draw_page_header(
+    draw: ImageDraw.ImageDraw,
+    days: list[date],
+    calendars: list[Calendar],
+    layout: Layout,
+) -> None:
+    draw_text(
+        draw,
+        (layout.margin, 0),
+        heading_text(days[0], days[-1]),
+        serif(font_size("month", layout)),
+    )
     if len(calendars) >= 2:
-        draw_legend(d, calendars)
+        draw_legend(draw, calendars, layout)
 
 
-def draw_day_headers(d, days: list[date]):
-    number_y = LAYOUT["header_height"] + LAYOUT["day_number_offset"]
-    for i, day in enumerate(days):
-        center = column_x(i) + COLUMN_WIDTH // 2
-        draw_text(d, (center, LAYOUT["header_height"]), f"{day:%A}".upper(),
-                  sans(FONT_SIZE["day_name"], bold=True), anchor="ma")
-        draw_text(d, (center, number_y), str(day.day), serif(FONT_SIZE["day_number"]), anchor="ma")
+def draw_day_headers(
+    draw: ImageDraw.ImageDraw,
+    days: list[date],
+    layout: Layout,
+) -> None:
+    number_y = layout.header_height + layout.day_number_offset
+    for index, day in enumerate(days):
+        center = column_x(index, layout) + layout.column_width // 2
+        draw_text(
+            draw,
+            (center, layout.header_height),
+            f"{day:%A}".upper(),
+            sans(font_size("day_name", layout), bold=True),
+            anchor="ma",
+        )
+        draw_text(
+            draw,
+            (center, number_y),
+            str(day.day),
+            serif(font_size("day_number", layout)),
+            anchor="ma",
+        )
 
 
-def draw_event_grid(d):
-    start = EVENTS_TOP
-    for i in range(1, DAYS):
-        x = column_x(i)
-        for y in range(start, EVENTS_BOTTOM, DIVIDER["period"]):
-            d.line((x, y, x, y + DIVIDER["dash"]), fill=INK["black"])
+def draw_event_grid(draw: ImageDraw.ImageDraw, layout: Layout) -> None:
+    for index in range(1, layout.days_count):
+        x = column_x(index, layout)
+        for y in range(layout.events_top, layout.events_bottom, layout.divider_period):
+            draw.line(
+                (x, y, x, min(y + layout.divider_dash, layout.events_bottom)),
+                fill=INK["black"],
+            )
 
 
-def draw_events(d, days: list[date], events: list[Event]):
-    gap = LAYOUT["event_gap"]
-    inset = LAYOUT["column_inset"]
-    for max_lines in (EVENT["max_lines"], EVENT["compact_max_lines"]):
-        rows = all_day_rows(events, days, max_lines)
-        row_heights = [max(h for _, _, (h, _) in row) for row in rows]
-        row_ys, tops = all_day_layout(rows, row_heights)
-        timed = [[event_item(e, max_lines) for e in timed_on_day(events, day)] for day in days]
-        if all(fits(items, gap, EVENTS_BOTTOM - top) for items, top in zip(timed, tops)):
-            break  # if even compact doesn't fit, stack() adds "+N more"
+def draw_events(
+    draw: ImageDraw.ImageDraw,
+    days: list[date],
+    events: list[Event],
+    layout: Layout,
+    clock_24h: bool,
+    max_event_lines: int,
+    compact_max_event_lines: int,
+) -> None:
+    """Draw all-day rows first, then timed events in each day column."""
 
-    for row, y in zip(rows, row_ys):
-        for first, _, (_, paint) in row:
-            paint(d, column_x(first) + inset, y)
+    selected_rows = None
+    selected_row_ys = None
+    selected_timed = None
 
-    for i, (items, top) in enumerate(zip(timed, tops)):
-        stack(d, column_x(i) + inset, items, top)
+    # Try the configured title wrapping first, then a compact one-line layout.
+    line_options = [max_event_lines]
+    if compact_max_event_lines != max_event_lines:
+        line_options.append(compact_max_event_lines)
+
+    for max_lines in line_options:
+        rows = all_day_rows(events, days, layout, max_lines)
+        row_heights = [max(item.height for _, _, item in row) for row in rows]
+        row_ys, tops = all_day_layout(rows, row_heights, layout)
+        timed = [
+            [
+                event_item(event, layout, max_lines, clock_24h)
+                for event in timed_on_day(events, day)
+            ]
+            for day in days
+        ]
+        if all(
+            fits(items, layout.event_gap, layout.events_bottom - top)
+            for items, top in zip(timed, tops)
+        ):
+            selected_rows, selected_row_ys, selected_timed = rows, row_ys, timed
+            break
+
+        selected_rows, selected_row_ys, selected_timed = rows, row_ys, timed
+
+    hidden_all_day = [0] * layout.days_count
+    visible_tops = [layout.events_top] * layout.days_count
+
+    for row, y in zip(selected_rows, selected_row_ys):
+        for first, last, item in row:
+            if y + item.height <= layout.events_bottom:
+                item.paint(draw, column_x(first, layout) + layout.column_inset, y)
+                for column in range(first, last + 1):
+                    visible_tops[column] = max(
+                        visible_tops[column],
+                        y + item.height + layout.event_gap,
+                    )
+            else:
+                for column in range(first, last + 1):
+                    hidden_all_day[column] += 1
+
+    for index, items in enumerate(selected_timed):
+        footer_y = layout.events_bottom - layout.more_height
+        bottom = footer_y if hidden_all_day[index] else layout.events_bottom
+        timed_hidden = stack(
+            draw,
+            column_x(index, layout) + layout.column_inset,
+            items,
+            visible_tops[index],
+            layout,
+            bottom=bottom,
+        )
+
+        if hidden_all_day[index] or timed_hidden:
+            labels = []
+            if hidden_all_day[index]:
+                labels.append(f"{hidden_all_day[index]} all-day")
+            if timed_hidden:
+                labels.append(f"{timed_hidden} events")
+            label = "+" + ", ".join(labels)
+            left = column_x(index, layout) + layout.column_inset
+            right = left + layout.event_width
+            draw.rectangle((left, footer_y, right, layout.events_bottom), fill=INK["white"])
+            label_font = sans(font_size("more", layout), bold=True)
+            label = truncate_line(label, label_font, layout.event_width - layout.more_inset)
+            draw_text(
+                draw,
+                (left + layout.more_inset, footer_y),
+                label,
+                label_font,
+            )
 
 
-def render(today: date, events: list[Event], calendars: list[Calendar]) -> Image.Image:
-    days = [today + timedelta(days=n) for n in range(DAYS)]
-    img = Image.new("RGB", SIZE, INK["white"])
-    d = ImageDraw.Draw(img)
+def fit_to_frame(
+    image: Image.Image,
+    frame_size: tuple[float, float] | None,
+    orientation: str,
+) -> Image.Image:
+    """Fit the calendar inside an optional physical frame, preserving aspect."""
 
-    draw_page_header(d, days, calendars)
-    draw_day_headers(d, days)
-    draw_event_grid(d)
-    draw_events(d, days, events)
+    if frame_size is None:
+        return image
 
-    img = fit_to_frame(img)
+    frame_width, frame_height = frame_size
+    if frame_width <= 0 or frame_height <= 0:
+        raise ValueError("Frame dimensions must be positive")
+
+    geometry = frame_geometry(image.width, image.height, (frame_width, frame_height), orientation)
+    _, _, offset_x, offset_y, rendered_size = geometry
+    calendar = image.resize(rendered_size, Image.Resampling.LANCZOS)
+
+    canvas = Image.new("RGB", image.size, INK["white"])
+    canvas.paste(calendar, (offset_x, offset_y))
+    return canvas
+
+
+def frame_geometry(
+    width: int,
+    height: int,
+    frame_size: tuple[float, float] | None,
+    frame_orientation: str,
+) -> tuple[float, float, int, int, tuple[int, int]] | None:
+    """Return (scale_x, scale_y, offset_x, offset_y, rendered_size) describing
+    how fit_to_frame() scales and centres the calendar within the panel, or
+    None if no physical frame is configured.
+
+    fit_to_frame() shrinks the full-size render to fit an optional physical
+    frame and centres it with white padding, via a LANCZOS resize. Any code
+    that needs to know where content actually ends up on the panel -- such
+    as partial_refresh_geometry() below -- must go through this same
+    scale/offset, or its boxes silently drift out of alignment with the
+    real, frame-fitted image whenever FRAME_SIZE is configured.
+    """
+
+    if frame_size is None:
+        return None
+
+    frame_width, frame_height = frame_size
+    if frame_orientation == "landscape":
+        frame_width, frame_height = max(frame_width, frame_height), min(frame_width, frame_height)
+    elif frame_orientation == "portrait":
+        frame_width, frame_height = min(frame_width, frame_height), max(frame_width, frame_height)
+    else:
+        raise ValueError("FRAME_ORIENTATION must be 'landscape' or 'portrait'")
+
+    frame_scale = min(width / frame_width, height / frame_height)
+    frame_pixels = (round(frame_width * frame_scale), round(frame_height * frame_scale))
+    image_scale = min(frame_pixels[0] / width, frame_pixels[1] / height)
+    rendered_size = (max(1, round(width * image_scale)), max(1, round(height * image_scale)))
+    offset_x = (width - rendered_size[0]) // 2
+    offset_y = (height - rendered_size[1]) // 2
+    # Recomputed from the rounded rendered_size rather than reused directly,
+    # since rounding each dimension separately can nudge the true per-axis
+    # ratio very slightly away from the nominal image_scale.
+    scale_x = rendered_size[0] / width
+    scale_y = rendered_size[1] / height
+    return scale_x, scale_y, offset_x, offset_y, rendered_size
+
+
+def partial_refresh_geometry(
+    layout: Layout,
+    frame_size: tuple[float, float] | None,
+    frame_orientation: str,
+) -> tuple[tuple[int, int, int, int], tuple[tuple[int, int, int, int], ...]]:
+    """Return on-panel pixel bounds for the event area and each day column.
+
+    These are in the SAME coordinate space as the final rendered image
+    (after fit_to_frame(), if a physical frame is configured), by mapping
+    through frame_geometry()'s scale and offset. A naive diff that instead
+    used raw, pre-frame-fit layout boxes to crop the already-frame-fitted
+    image would silently drift out of alignment with where content actually
+    ends up, clipping part of a real change out of the refreshed region.
+    """
+
+    geometry = frame_geometry(layout.width, layout.height, frame_size, frame_orientation)
+    if geometry is None:
+        scale_x = scale_y = 1.0
+        offset_x = offset_y = 0
+    else:
+        scale_x, scale_y, offset_x, offset_y, _ = geometry
+
+    # A shared mapped edge for neighbouring columns means they meet exactly
+    # instead of overlapping or leaving a gap due to floor/ceil rounding.
+    source_edges = [column_x(index, layout) for index in range(layout.days_count)]
+    source_edges.append(column_x(layout.days_count - 1, layout) + layout.column_width)
+    display_edges = [offset_x + floor(edge * scale_x) for edge in source_edges]
+
+    # LANCZOS resizing can spread a changed source pixel beyond its original
+    # coordinate. Scale the safety margin with the downsampling ratio.
+    resample_padding = ceil(3 / min(scale_x, scale_y))
+    source_top = max(0, layout.events_top - resample_padding)
+    source_bottom = min(layout.height, layout.events_bottom + resample_padding)
+    display_top = offset_y + floor(source_top * scale_y)
+    display_bottom = offset_y + ceil(source_bottom * scale_y)
+
+    content = (display_edges[0], display_top, display_edges[-1], display_bottom)
+    columns = tuple(
+        (display_edges[index], display_top, display_edges[index + 1], display_bottom)
+        for index in range(layout.days_count)
+    )
+    return content, columns
+
+
+def make_palette() -> Image.Image:
+    """Return the six-colour palette used by the renderer."""
 
     palette = Image.new("P", (1, 1))
-    palette.putpalette([channel for rgb in INK.values() for channel in rgb])
-    return img.quantize(palette=palette, dither=Image.Dither.NONE)
+    values = [channel for name in PALETTE_ORDER for channel in INK[name]]
+    palette.putpalette(values + [0] * (768 - len(values)))
+    return palette
+
+
+def render(
+    today: date,
+    events: list[Event],
+    calendars: list[Calendar],
+    *,
+    width: int = BASE_SIZE[0],
+    height: int = BASE_SIZE[1],
+    clock_24h: bool = False,
+    frame_size: tuple[float, float] | None = None,
+    frame_orientation: str = "landscape",
+    max_event_lines: int = 2,
+    compact_max_event_lines: int = 1,
+    days_to_show: int = DAYS,
+) -> Image.Image:
+    """Render the six-colour calendar panel as a quantized, display-ready image."""
+
+    if not 1 <= days_to_show <= 7:
+        raise ValueError("days_to_show must be between 1 and 7")
+    if max_event_lines < 1 or compact_max_event_lines < 1:
+        raise ValueError("Event line limits must be positive")
+
+    layout = make_layout(width, height, days_to_show)
+    days = [today + timedelta(days=index) for index in range(days_to_show)]
+    image = Image.new("RGB", (width, height), INK["white"])
+    draw = ImageDraw.Draw(image)
+
+    draw_page_header(draw, days, calendars, layout)
+    draw_day_headers(draw, days, layout)
+    draw_event_grid(draw, layout)
+    draw_events(
+        draw,
+        days,
+        events,
+        layout,
+        clock_24h,
+        max_event_lines,
+        compact_max_event_lines,
+    )
+
+    image = fit_to_frame(image, frame_size, frame_orientation)
+    return image.quantize(palette=make_palette(), dither=Image.Dither.NONE)

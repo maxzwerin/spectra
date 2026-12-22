@@ -1,66 +1,141 @@
-from datetime import timedelta
+from __future__ import annotations
+
 import logging
+import time
+
+logger = logging.getLogger(__name__)
+
+REFRESH_SPEEDS = {"NORMAL", "MEDIUM", "FAST"}
+
+
+class PartialRefreshUnsupported(RuntimeError):
+    """Raised by show_partial() when the driver/display can't do one.
+
+    This is a normal, expected condition on an older ``inky`` library or a
+    non-Spectra6 display, not a bug: callers are expected to catch it (or
+    the broader ``Exception`` it's a subclass of) and fall back to show().
+    """
 
 
 class InkyDisplay:
-    def __init__(self):
+    """Initialise Inky using EEPROM auto-detection, as in Pimoroni's examples."""
+
+    def __init__(self, refresh_speed: str = "NORMAL"):
         from inky.auto import auto
 
-        self.inky = auto()  # detects the panel from its EEPROM
+        # Do not enable ask_user here: this program normally runs under systemd
+        # without an interactive terminal. EEPROM detection is still automatic.
+        self.inky = auto(verbose=True)
+        self.width = int(self.inky.width)
+        self.height = int(self.inky.height)
 
-    @property
-    def supports_partial_refresh(self) -> bool:
-        return all(
-            callable(getattr(self.inky, name, None))
-            for name in ("set_region", "reset_region")
-        ) and all(hasattr(self.inky, name) for name in ("NORMAL", "MEDIUM"))
+        if self.width <= 0 or self.height <= 0:
+            raise RuntimeError(f"Invalid Inky display dimensions: {self.width}x{self.height}")
 
-    def show(self, panel, regions=None):
+        # Needs inky >= 2.7.0 and a Spectra 6 panel; older drivers or other
+        # displays simply don't have these methods, and partial refreshes
+        # fall back to full ones via PartialRefreshUnsupported below.
+        self._supports_partial = hasattr(self.inky, "set_region") and hasattr(self.inky, "reset_region")
+
+        self._full_speed_value = self._set_refresh_speed(refresh_speed)
+        logger.info("Detected Inky display: %dx%d", self.width, self.height)
+        if not self._supports_partial:
+            logger.info(
+                "This Inky driver/display has no partial-refresh support "
+                "(needs inky >= 2.7.0 on a Spectra 6 display); partial "
+                "refreshes will fall back to full ones"
+            )
+
+    def _resolve_speed(self, speed_name: str):
+        """Validate a NORMAL/MEDIUM/FAST name and return the driver's
+        matching constant, or None if this driver has no speed controls."""
+
+        speed_name = speed_name.upper()
+        if speed_name not in REFRESH_SPEEDS:
+            raise ValueError("Refresh speed must be NORMAL, MEDIUM, or FAST")
+
+        if not hasattr(self.inky, "speed"):
+            return None
+        return getattr(self.inky, speed_name, None)
+
+    def _set_refresh_speed(self, speed_name: str):
+        """Apply a refresh speed immediately and return its resolved value
+        (or None if this driver doesn't expose speed controls)."""
+
+        speed_value = self._resolve_speed(speed_name)
+        if speed_value is None:
+            logger.info("This Inky driver does not expose refresh speed controls; using its default")
+            return None
+
+        self.inky.speed = speed_value
+        logger.info("Inky refresh speed: %s", speed_name.upper())
+        return speed_value
+
+    def show(self, panel) -> float:
+        """Send a complete image to Inky and return the refresh duration."""
+
+        if panel.size != (self.width, self.height):
+            raise ValueError(
+                f"Panel image is {panel.width}x{panel.height}; "
+                f"display expects {self.width}x{self.height}"
+            )
+
+        start = time.monotonic()
         self.inky.set_image(panel)
-
-        if regions and self.supports_partial_refresh:
-            try:
-                self.inky.speed = self.inky.MEDIUM
-                for region in regions:
-                    self.inky.set_region(*region)
-                    self.inky.show()
-            finally:
-                # The region is sticky in the Inky driver. Always clear it so
-                # a later full update cannot accidentally remain partial.
-                try:
-                    self.inky.reset_region()
-                finally:
-                    self.inky.speed = self.inky.NORMAL
-            return
-
-        if regions and not self.supports_partial_refresh:
-            logging.warning("Partial refresh requested but unsupported by this Inky driver; using full refresh")
-
-        if callable(getattr(self.inky, "reset_region", None)):
+        if self._supports_partial:
             self.inky.reset_region()
-        if hasattr(self.inky, "NORMAL"):
-            self.inky.speed = self.inky.NORMAL
-        self.inky.show()  # takes 10-30 seconds
+        if self._full_speed_value is not None:
+            self.inky.speed = self._full_speed_value
+        self.inky.show()
+        elapsed = time.monotonic() - start
+        logger.info("Full display refresh took %.1fs", elapsed)
+        return elapsed
 
+    def show_partial(
+        self,
+        panel,
+        regions: list[tuple[int, int, int, int]],
+        speed: str = "MEDIUM",
+    ) -> float:
+        """Refresh only the given (left, top, right, bottom) boxes.
 
-class RefreshButton:
-    GPIO = 5
+        Follows Pimoroni's own example (examples/spectra6/month_calendar.py):
+        set_image() once with the full panel, then set_region() + show() for
+        each box in turn, at the given speed. The selected region and partial
+        speed remain in the driver after the update. The next full show() resets
+        the region and restores the configured full-refresh speed.
 
-    def __init__(self):
-        import gpiod
-        import gpiodevice
-        from gpiod.line import Bias, Direction, Edge
+        Raises PartialRefreshUnsupported if this driver/display doesn't
+        support set_region()/reset_region() at all; callers should treat
+        that the same as any other failure and fall back to show().
+        """
 
-        chip = gpiodevice.find_chip_by_platform()
-        offset = chip.line_offset_from_id(self.GPIO)
-        settings = gpiod.LineSettings(
-            direction=Direction.INPUT, bias=Bias.PULL_UP, edge_detection=Edge.FALLING,
-            debounce_period=timedelta(milliseconds=50),
-        )
-        self.lines = chip.request_lines(consumer="calendar-dashboard", config={offset: settings})
+        if not self._supports_partial:
+            raise PartialRefreshUnsupported(
+                "This Inky driver/display does not support set_region()/reset_region()"
+            )
+        if panel.size != (self.width, self.height):
+            raise ValueError(
+                f"Panel image is {panel.width}x{panel.height}; "
+                f"display expects {self.width}x{self.height}"
+            )
+        if not regions:
+            raise ValueError("show_partial() needs at least one region")
 
-    def wait(self, seconds: float) -> bool:
-        pressed = self.lines.wait_edge_events(timedelta(seconds=seconds))
-        if pressed:
-            self.lines.read_edge_events()  # clear the event so it isn't reported again next time
-        return bool(pressed)
+        speed_value = self._resolve_speed(speed)
+
+        start = time.monotonic()
+        # Match Pimoroni's example: load the complete image once, then select
+        # and refresh each requested window. Do not reset the region or restore
+        # full speed here. The next full show() clears the region and restores
+        # the configured full-refresh speed before refreshing the whole panel.
+        self.inky.set_image(panel)
+        for left, top, right, bottom in regions:
+            self.inky.set_region(left, top, right - left, bottom - top)
+            if speed_value is not None:
+                self.inky.speed = speed_value
+            self.inky.show()
+
+        elapsed = time.monotonic() - start
+        logger.info("Partial refresh of %d region(s) took %.1fs", len(regions), elapsed)
+        return elapsed

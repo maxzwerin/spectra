@@ -1,17 +1,27 @@
-"""Plan safe partial refreshes from two rendered calendar frames."""
+"""Plan safe partial refreshes from two rendered calendar frames.
+
+Ported from the simpler, frame-geometry-aware approach used in the "known
+good" build of this project, in place of an earlier per-event reflow
+tracker. That tracker computed its boxes from pre-frame-fit layout
+coordinates but cropped them out of the post-frame-fit image, so whenever
+FRAME_SIZE was configured, its regions silently drifted out of alignment
+with where content actually ended up -- clipping part of a real change out
+of the refreshed area. This plan instead always diffs the two complete
+frames directly and only ever uses boxes from render.partial_refresh_geometry(),
+which is already mapped into the same coordinate space as the final image.
+"""
 
 from dataclasses import dataclass
 
 from PIL import Image, ImageChops
 
-Box = tuple[int, int, int, int]
-Region = tuple[int, int, int, int]  # x, y, width, height
+Box = tuple[int, int, int, int]  # left, top, right, bottom
 
 
 @dataclass(frozen=True)
 class RefreshPlan:
     mode: str  # "none", "partial", or "full"
-    regions: tuple[Region, ...] = ()
+    regions: tuple[Box, ...] = ()
     reason: str = ""
 
 
@@ -28,10 +38,13 @@ def plan_refresh(
 ) -> RefreshPlan:
     """Return a conservative refresh plan for two complete rendered frames.
 
-    A partial refresh is allowed only when every changed pixel is inside the
-    event-content area and the changes affect at most ``max_partial_columns``.
-    Adjacent affected columns are combined into a single display region.
+    A partial refresh is allowed only when every changed pixel is inside
+    ``content_bounds`` and the changes affect at most ``max_partial_columns``
+    of ``column_bounds``. Adjacent affected columns are combined into a
+    single display region, since each region costs a full display refresh
+    regardless of its size, so merging adjacent ones is never a loss.
     """
+
     if previous.size != current.size:
         return RefreshPlan("full", reason="frame dimensions changed")
 
@@ -66,8 +79,8 @@ def plan_refresh(
     if len(affected) > max_partial_columns:
         return RefreshPlan("full", reason="changes span too many day columns")
 
-    # Merge contiguous columns. Each region is half-open and expressed as
-    # x, y, width, height for Inky.set_region().
+    # Merge contiguous columns so two adjacent changed days become one
+    # region instead of two separately-timed partial refreshes.
     groups: list[list[int]] = []
     for index in affected:
         if not groups or index != groups[-1][-1] + 1:
@@ -81,6 +94,6 @@ def plan_refresh(
         top = min(column_bounds[index][1] for index in group)
         right = max(column_bounds[index][2] for index in group)
         bottom = max(column_bounds[index][3] for index in group)
-        regions.append((left, top, right - left, bottom - top))
+        regions.append((left, top, right, bottom))
 
     return RefreshPlan("partial", tuple(regions), "localized event change")
