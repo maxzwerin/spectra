@@ -120,6 +120,35 @@ class EventLayout:
 
     height: int
     paint: Callable[[ImageDraw.ImageDraw, int, int], None]
+    event: Event
+
+
+@dataclass(frozen=True)
+class EventPlacement:
+    """The visible placement of one event or one dynamic overflow label."""
+
+    day_indices: tuple[int, ...]
+    bounds: tuple[int, int, int, int]
+    signature: tuple
+    is_event: bool = True
+
+
+def event_identity(event: Event) -> str:
+    """Return a stable key for one event occurrence in the rendered window."""
+
+    identity = event.uid or f"{event.title}|{event.start.isoformat()}|{event.end.isoformat()}"
+    return f"{event.calendar}|{identity}|{event.start.isoformat()}"
+
+
+def event_signature(event: Event) -> tuple:
+    return (
+        event.title,
+        event.start.isoformat(),
+        event.end.isoformat(),
+        event.all_day,
+        event.calendar,
+        event.ink,
+    )
 
 
 def make_layout(width: int, height: int, days_count: int = DAYS) -> Layout:
@@ -316,7 +345,7 @@ def event_item(
                     text_on(event.ink),
                 )
 
-        return EventLayout(height, paint)
+        return EventLayout(height, paint, event)
 
     line_height = round(EVENT["timed_line_height"] * layout.scale)
     text_indent = round(EVENT["text_indent"] * layout.scale)
@@ -341,7 +370,7 @@ def event_item(
             sans(font_size("event_time", layout)),
         )
 
-    return EventLayout(height, paint)
+    return EventLayout(height, paint, event)
 
 
 def all_day_rows(
@@ -421,6 +450,8 @@ def stack(
     top: int,
     layout: Layout,
     bottom: int | None = None,
+    day_index: int = 0,
+    placements: dict[str, EventPlacement] | None = None,
 ) -> int:
     """Draw timed events and return how many were hidden by column overflow."""
 
@@ -429,6 +460,13 @@ def stack(
         y = top
         for item in items:
             item.paint(draw, x, y)
+            if placements is not None:
+                key = f"{event_identity(item.event)}|day:{day_index}"
+                placements[key] = EventPlacement(
+                    day_indices=(day_index,),
+                    bounds=(x, y, x + layout.event_width + 1, y + item.height + 1),
+                    signature=event_signature(item.event),
+                )
             y += item.height + layout.event_gap
         return 0
 
@@ -440,22 +478,36 @@ def stack(
         if y + item.height > label_bottom:
             remaining = len(items) - index
             if top <= label_bottom:
+                label = f"+{remaining} more"
                 draw_text(
                     draw,
                     (x + layout.more_inset, y),
-                    f"+{remaining} more",
+                    label,
                     sans(font_size("more", layout), bold=True),
                 )
+                if placements is not None:
+                    placements[f"overflow|day:{day_index}"] = EventPlacement(
+                        day_indices=(day_index,),
+                        bounds=(x, y, x + layout.event_width + 1, min(bottom, y + layout.more_height) + 1),
+                        signature=(label,),
+                        is_event=False,
+                    )
                 return 0
             return remaining
 
         item.paint(draw, x, y)
+        if placements is not None:
+            key = f"{event_identity(item.event)}|day:{day_index}"
+            placements[key] = EventPlacement(
+                day_indices=(day_index,),
+                bounds=(x, y, x + layout.event_width + 1, y + item.height + 1),
+                signature=event_signature(item.event),
+            )
         y += item.height + layout.event_gap
     return 0
 
 
 def heading_text(first: date, last: date) -> str:
-    # The four-day view is headed by the month containing its first day.
     return f"{first:%B %Y}"
 
 
@@ -596,6 +648,7 @@ def draw_events(
     clock_24h: bool,
     max_event_lines: int,
     compact_max_event_lines: int,
+    placements: dict[str, EventPlacement] | None = None,
 ) -> None:
     """Draw all-day rows first, then timed events in each day column."""
 
@@ -634,7 +687,16 @@ def draw_events(
     for row, y in zip(selected_rows, selected_row_ys):
         for first, last, item in row:
             if y + item.height <= layout.events_bottom:
-                item.paint(draw, column_x(first, layout) + layout.column_inset, y)
+                x = column_x(first, layout) + layout.column_inset
+                item.paint(draw, x, y)
+                if placements is not None:
+                    key = event_identity(item.event)
+                    box_width = layout.event_width + (last - first) * layout.column_width
+                    placements[key] = EventPlacement(
+                        day_indices=tuple(range(first, last + 1)),
+                        bounds=(x, y, x + box_width + 1, y + item.height + 1),
+                        signature=event_signature(item.event),
+                    )
                 for column in range(first, last + 1):
                     visible_tops[column] = max(
                         visible_tops[column],
@@ -654,6 +716,8 @@ def draw_events(
             visible_tops[index],
             layout,
             bottom=bottom,
+            day_index=index,
+            placements=placements,
         )
 
         if hidden_all_day[index] or timed_hidden:
@@ -674,6 +738,13 @@ def draw_events(
                 label,
                 label_font,
             )
+            if placements is not None:
+                placements[f"overflow|day:{index}"] = EventPlacement(
+                    day_indices=(index,),
+                    bounds=(left, footer_y, right + 1, layout.events_bottom + 1),
+                    signature=(label,),
+                    is_event=False,
+                )
 
 
 def fit_to_frame(
@@ -786,6 +857,37 @@ def partial_refresh_geometry(
     return content, columns
 
 
+
+def map_event_placements(
+    placements: dict[str, EventPlacement],
+    width: int,
+    height: int,
+    frame_size: tuple[float, float] | None,
+    frame_orientation: str,
+) -> None:
+    """Map renderer placements into final panel coordinates in place."""
+
+    geometry = frame_geometry(width, height, frame_size, frame_orientation)
+    if geometry is None:
+        return
+
+    scale_x, scale_y, offset_x, offset_y, _ = geometry
+    for key, placement in list(placements.items()):
+        left, top, right, bottom = placement.bounds
+        mapped = (
+            max(0, offset_x + floor(left * scale_x)),
+            max(0, offset_y + floor(top * scale_y)),
+            min(width, offset_x + ceil(right * scale_x)),
+            min(height, offset_y + ceil(bottom * scale_y)),
+        )
+        placements[key] = EventPlacement(
+            day_indices=placement.day_indices,
+            bounds=mapped,
+            signature=placement.signature,
+            is_event=placement.is_event,
+        )
+
+
 def make_palette() -> Image.Image:
     """Return the six-colour palette used by the renderer."""
 
@@ -808,6 +910,7 @@ def render(
     max_event_lines: int = 2,
     compact_max_event_lines: int = 1,
     days_to_show: int = DAYS,
+    placements: dict[str, EventPlacement] | None = None,
 ) -> Image.Image:
     """Render the six-colour calendar panel as a quantized, display-ready image."""
 
@@ -818,6 +921,8 @@ def render(
 
     layout = make_layout(width, height, days_to_show)
     days = [today + timedelta(days=index) for index in range(days_to_show)]
+    if placements is not None:
+        placements.clear()
     image = Image.new("RGB", (width, height), INK["white"])
     draw = ImageDraw.Draw(image)
 
@@ -832,7 +937,10 @@ def render(
         clock_24h,
         max_event_lines,
         compact_max_event_lines,
+        placements=placements,
     )
 
     image = fit_to_frame(image, frame_size, frame_orientation)
+    if placements is not None:
+        map_event_placements(placements, width, height, frame_size, frame_orientation)
     return image.quantize(palette=make_palette(), dither=Image.Dither.NONE)

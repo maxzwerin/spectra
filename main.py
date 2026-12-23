@@ -11,10 +11,8 @@ from calendars import ICSFeeds
 from devices import InkyDisplay
 from PIL import Image
 
-from render import DAYS, make_layout, partial_refresh_geometry, render
+from render import DAYS, EventPlacement, make_layout, partial_refresh_geometry, render
 from refresh import plan_refresh
-
-MAX_PARTIAL_COLUMNS = 2
 
 
 logger = logging.getLogger("spectra")
@@ -185,6 +183,7 @@ def seconds_until_next_check(
 @dataclass
 class DisplayState:
     image: Image.Image | None = None
+    placements: dict[str, EventPlacement] | None = None
     partial_updates: int = 0
 
 
@@ -213,6 +212,7 @@ def refresh(
     if snapshot.usable_feeds == 0:
         raise RuntimeError("No calendar feeds are currently available; keeping the existing display")
 
+    placements: dict[str, EventPlacement] = {}
     panel = render(
         today=today,
         events=snapshot.events,
@@ -225,10 +225,12 @@ def refresh(
         max_event_lines=settings.event_max_lines,
         compact_max_event_lines=settings.event_compact_max_lines,
         days_to_show=settings.days_to_show,
+        placements=placements,
     )
 
     previous = state.image
     if not force and previous is not None and panel.tobytes() == previous.tobytes():
+        state.placements = placements
         logger.info("Calendar checked; display is already up to date")
         return
 
@@ -244,17 +246,27 @@ def refresh(
         content_bounds, column_bounds = partial_refresh_geometry(
             layout, settings.frame_size, settings.frame_orientation
         )
-        plan = plan_refresh(previous, panel, content_bounds, column_bounds, MAX_PARTIAL_COLUMNS)
+        plan = plan_refresh(
+            previous,
+            panel,
+            content_bounds,
+            column_bounds,
+            state.placements,
+            placements,
+        )
 
         if plan.mode == "none":
             state.image = panel
+            state.placements = placements
             return
 
         if plan.mode == "partial":
             try:
                 display.show_partial(panel, list(plan.regions), speed=settings.partial_refresh_speed)
                 state.image = panel
+                state.placements = placements
                 state.partial_updates += 1
+                logger.info("Partial refresh: %s", plan.reason)
                 return
             except Exception:
                 logger.exception("Partial refresh failed; falling back to a full refresh")
@@ -263,6 +275,7 @@ def refresh(
 
     display.show(panel)
     state.image = panel
+    state.placements = placements
     state.partial_updates = 0
 
 
